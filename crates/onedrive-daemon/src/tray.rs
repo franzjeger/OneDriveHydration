@@ -880,10 +880,9 @@ impl DBusMenu {
         let mut children = Vec::new();
         if parent_id == MENU_ROOT && recursion_depth != 0 {
             for id in self.item_ids() {
-                let props = self
-                    .item_properties(id)
-                    .expect("item_ids only lists ids item_properties knows");
-                children.push(leaf_value(id, props)?);
+                if let Some(props) = self.item_properties(id) {
+                    children.push(leaf_value(id, props)?);
+                }
             }
         }
         Ok((
@@ -1030,7 +1029,7 @@ fn apply_presentation(
         }
     }
     if !updated.is_empty() {
-        menu_state.revision += 1;
+        menu_state.revision = menu_state.revision.wrapping_add(1);
         let emitter = menu.signal_emitter();
         zbus::block_on(DBusMenu::items_properties_updated(
             emitter,
@@ -1451,17 +1450,13 @@ pub fn run(connection: zbus::blocking::Connection, options: TrayOptions) -> io::
                 }
             }
             Ok(TrayEvent::SignIn) => {
-                // BeginEnrollment binds its loopback listener and returns
-                // the URL at once — the wait for the browser redirect lives
-                // in the service — but a bus round trip is still a round
-                // trip, and this loop must stay free to render state.
                 let connection = connection.clone();
                 let opener = Arc::clone(&sign_in_opener);
                 thread::spawn(move || match begin_enrollment(&connection) {
-                    Ok(url) => (opener.open_url)(&url),
-                    // EnrollmentBusy and EnrollmentUnavailable both land
-                    // here, quoted; a click that did nothing must leave a
-                    // trace, and stderr reaches the journal.
+                    Ok(url) if url.starts_with("https://") => (opener.open_url)(&url),
+                    Ok(_) => {
+                        eprintln!("onedrive-hydration-tray: refused non-HTTPS sign-in URL from bus")
+                    }
                     Err(e) => eprintln!("onedrive-hydration-tray: sign-in could not start: {e}"),
                 });
             }

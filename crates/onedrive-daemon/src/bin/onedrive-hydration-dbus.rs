@@ -67,38 +67,42 @@ fn main() -> io::Result<()> {
         .object_server()
         .interface::<_, ControlSurface>(OBJECT_PATH)
         .map_err(io::Error::other)?;
+    let bus_alive = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
     {
         let desktop_iface = connection
             .object_server()
             .interface::<_, ControlSurface>(OBJECT_PATH)
             .map_err(io::Error::other)?;
         let desktop_socket = socket.clone();
-        std::thread::spawn(move || loop {
-            let mut state = onedrive_hydration_daemon::control_request(&desktop_socket, "desktop")
-                .ok()
-                .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
-                .filter(|v| v.get("version").and_then(|v| v.as_u64()) == Some(1))
-                .unwrap_or_else(|| serde_json::json!({"available": false}));
-            if state.get("version").is_some() {
-                state["available"] = true.into();
-                if let Ok(bytes) = std::fs::read(desktop_socket.with_extension("profile.json")) {
-                    if let Ok(profile) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                        state["account"] = profile;
+        let desktop_bus_alive = std::sync::Arc::clone(&bus_alive);
+        std::thread::spawn(move || {
+            while desktop_bus_alive.load(std::sync::atomic::Ordering::Acquire) {
+                let mut state =
+                    onedrive_hydration_daemon::control_request(&desktop_socket, "desktop")
+                        .ok()
+                        .and_then(|s| serde_json::from_str::<serde_json::Value>(&s).ok())
+                        .filter(|v| v.get("version").and_then(|v| v.as_u64()) == Some(1))
+                        .unwrap_or_else(|| serde_json::json!({"available": false}));
+                if state.get("version").is_some() {
+                    state["available"] = true.into();
+                    if let Ok(bytes) = std::fs::read(desktop_socket.with_extension("profile.json"))
+                    {
+                        if let Ok(profile) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                            state["account"] = profile;
+                        }
                     }
                 }
+                if let Err(e) = publish_desktop(&desktop_iface, state.to_string()) {
+                    eprintln!("onedrive-hydration-dbus: could not publish desktop state: {e}");
+                    if matches!(e, zbus::Error::InputOutput(_)) {
+                        desktop_bus_alive.store(false, std::sync::atomic::Ordering::Release);
+                        break;
+                    }
+                }
+                desktop_wakeup.wait_timeout(std::time::Duration::from_secs(2));
             }
-            if let Err(e) = publish_desktop(&desktop_iface, state.to_string()) {
-                eprintln!("onedrive-hydration-dbus: could not publish desktop state: {e}");
-            }
-            desktop_wakeup.wait_timeout(std::time::Duration::from_secs(2));
         });
     }
-    // The daemon's second socket, derived the way the daemon derives it: the
-    // sign-in conclusion lives at `.auth` next to the control socket's
-    // `.ctl`. Watched on its own thread with its own backoff, because the
-    // two sockets fail independently — a daemon built before the auth-state
-    // surface serves the first and not the second, and that must cost this
-    // service nothing but a quiet, bounded retry and an honest "unknown".
     let auth_socket = auth_state::auth_socket(&socket);
     eprintln!(
         "onedrive-hydration-dbus: serving {BUS_NAME} at {OBJECT_PATH}, watching {} and {}",
@@ -110,6 +114,7 @@ fn main() -> io::Result<()> {
             .object_server()
             .interface::<_, ControlSurface>(OBJECT_PATH)
             .map_err(io::Error::other)?;
+        let cred_bus_alive = std::sync::Arc::clone(&bus_alive);
         std::thread::spawn(move || {
             watch_credential(
                 &auth_socket,
@@ -118,25 +123,30 @@ fn main() -> io::Result<()> {
                         eprintln!(
                             "onedrive-hydration-dbus: could not publish a credential change: {e}"
                         );
+                        if matches!(e, zbus::Error::InputOutput(_)) {
+                            cred_bus_alive.store(false, std::sync::atomic::Ordering::Release);
+                        }
                     }
                 },
                 &mut std::thread::sleep,
-                &mut || true,
+                &mut || cred_bus_alive.load(std::sync::atomic::Ordering::Acquire),
             );
         });
     }
 
-    // The bus connection runs on its own thread inside zbus; this thread's
-    // whole job is holding the watch connection to the daemon.
+    let main_bus_alive = std::sync::Arc::clone(&bus_alive);
     watch_daemon(
         &socket,
         &mut |state| {
             if let Err(e) = publish_state(&iface, state) {
                 eprintln!("onedrive-hydration-dbus: could not publish a state change: {e}");
+                if matches!(e, zbus::Error::InputOutput(_)) {
+                    main_bus_alive.store(false, std::sync::atomic::Ordering::Release);
+                }
             }
         },
         &mut std::thread::sleep,
-        &mut || true,
+        &mut || main_bus_alive.load(std::sync::atomic::Ordering::Acquire),
     );
     Ok(())
 }

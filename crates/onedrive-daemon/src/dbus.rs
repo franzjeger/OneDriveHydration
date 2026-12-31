@@ -113,14 +113,15 @@ pub struct DaemonState {
 /// half-applied line is still better than a dead watch connection.
 pub fn apply_state_line(line: &str, state: &mut DaemonState) -> bool {
     let mut recognized = false;
-    // `uploading` is the one key whose value is not a `<u64>`: a space-joined
-    // list of escaped paths. It is also the newest key, so it is always the
-    // last token on the line — which is what makes it possible to parse here
-    // at all, because `split_whitespace` would otherwise split the value into
-    // fragments. Everything before it is the usual `key=<u64>` tokens.
-    let (head, uploading) = match line.rsplit_once(" uploading=") {
-        Some((head, value)) => (head, Some(value)),
-        None => (line, None),
+    // `uploading` is a space-joined list of wire-encoded paths (which may
+    // legitimately contain `=`, e.g. `b=c.txt`), so it is always the last key
+    // on the wire line. Handle both `" uploading="` and a leading `"uploading="`.
+    let (head, uploading) = if let Some(value) = line.strip_prefix("uploading=") {
+        ("", Some(value))
+    } else if let Some((head, value)) = line.rsplit_once(" uploading=") {
+        (head, Some(value))
+    } else {
+        (line, None)
     };
     for token in head.split_whitespace() {
         let Some((key, value)) = token.split_once('=') else {
@@ -134,17 +135,12 @@ pub fn apply_state_line(line: &str, state: &mut DaemonState) -> bool {
             "excluded" => state.excluded = value,
             "exposures" => state.exposures = value,
             "downloading" => state.downloading = value,
-            // The framework renders a bool as `<u64>` (0/1); the product's
-            // "Indexing" is that flag, true for any non-zero.
             "scanning" => state.indexing = value != 0,
             _ => continue,
         }
         recognized = true;
     }
     if let Some(value) = uploading {
-        // Empty value means "nothing is being sent" — the daemon writes the
-        // key with no paths rather than omitting it, so an empty list is a
-        // recognised state, not an absent one.
         state.uploading = if value.is_empty() {
             Vec::new()
         } else {
@@ -175,6 +171,30 @@ pub fn apply_state_line(line: &str, state: &mut DaemonState) -> bool {
 /// promptly as EOF because the socket closes with its process. The write half
 /// stays open too, unlike `control_request`'s: after `watch` the daemon never
 /// reads again, and the fully open socket is the whole subscription.
+fn read_bounded_watch_line(
+    reader: &mut BufReader<UnixStream>,
+    max_bytes: usize,
+) -> std::io::Result<Option<String>> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    let n = reader
+        .by_ref()
+        .take((max_bytes + 1) as u64)
+        .read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes && !buf.ends_with(b"\n") {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidData,
+            "watch line exceeded safety cap",
+        ));
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+}
+
 fn watch_once(
     socket: &Path,
     state: &mut DaemonState,
@@ -183,6 +203,9 @@ fn watch_once(
     let Ok(mut stream) = UnixStream::connect(socket) else {
         return false;
     };
+    if !crate::stream_peer_same_uid(&stream) {
+        return false;
+    }
     if stream
         .set_write_timeout(Some(Duration::from_secs(10)))
         .is_err()
@@ -191,9 +214,10 @@ fn watch_once(
         return false;
     }
     let mut saw_state_line = false;
-    for line in BufReader::new(stream).lines() {
-        let Ok(line) = line else { break };
-        if apply_state_line(&line, state) {
+    let mut reader = BufReader::new(stream);
+    while let Ok(Some(raw)) = read_bounded_watch_line(&mut reader, 1024 * 1024) {
+        let line = raw.trim_end_matches(['\r', '\n']);
+        if apply_state_line(line, state) {
             state.daemon_running = true;
             saw_state_line = true;
             on_state(state.clone());
@@ -233,6 +257,11 @@ pub fn watch_daemon(
         };
         let saw_state_line = watch_once(socket, &mut state, &mut publish_distinct);
         state.daemon_running = false;
+        // Clear in-flight activity when the daemon disappears so D-Bus properties
+        // never advertise live transfers on a stopped daemon.
+        state.downloading = 0;
+        state.indexing = false;
+        state.uploading.clear();
         publish_distinct(state.clone());
         // Reset only when the daemon actually spoke the protocol. A socket
         // that accepts but never sends a state line — a daemon at its
@@ -279,6 +308,9 @@ fn watch_credential_once(
     let Ok(mut stream) = UnixStream::connect(socket) else {
         return false;
     };
+    if !crate::stream_peer_same_uid(&stream) {
+        return false;
+    }
     if stream
         .set_write_timeout(Some(Duration::from_secs(10)))
         .is_err()
@@ -287,9 +319,10 @@ fn watch_credential_once(
         return false;
     }
     let mut saw_state_line = false;
-    for line in BufReader::new(stream).lines() {
-        let Ok(line) = line else { break };
-        if let Some(credential) = apply_credential_line(&line) {
+    let mut reader = BufReader::new(stream);
+    while let Ok(Some(raw)) = read_bounded_watch_line(&mut reader, 16 * 1024) {
+        let line = raw.trim_end_matches(['\r', '\n']);
+        if let Some(credential) = apply_credential_line(line) {
             *state = credential;
             saw_state_line = true;
             on_state(*state);
@@ -519,6 +552,11 @@ impl ControlSurface {
         #[zbus(connection)] connection: &zbus::Connection,
     ) -> Result<String, Error> {
         self.caller_permitted(&header, connection).await?;
+        if path.is_empty() || path.contains(['\n', '\r', '\0']) {
+            return Err(Error::InvalidPath(
+                "conflict path cannot be empty or contain control characters".to_owned(),
+            ));
+        }
         let socket = self.socket.clone();
         let reply =
             blocking::unblock(move || crate::control_request(&socket, &format!("review {path}")))
@@ -630,20 +668,36 @@ impl ControlSurface {
         #[zbus(connection)] connection: &zbus::Connection,
     ) -> Result<(), Error> {
         self.caller_permitted(&header, connection).await?;
+        if !matches!(operation.as_str(), "keep" | "free") || paths.is_empty() || paths.len() > 1000
+        {
+            return Err(Error::Failed(
+                "Choose files or folders and a valid availability action".into(),
+            ));
+        }
         let state: serde_json::Value =
             serde_json::from_str(&self.desktop_state).map_err(|e| Error::Failed(e.to_string()))?;
+        if state
+            .get("resolution")
+            .and_then(|r| r.get("running"))
+            .and_then(|v| v.as_bool())
+            .unwrap_or(false)
+        {
+            return Err(Error::Failed("Finish the conflict resolution first".into()));
+        }
         let mount = state
             .get("mount")
             .and_then(|v| v.as_str())
             .filter(|_| self.state.daemon_running)
-            .ok_or_else(|| {
-                Error::DaemonUnavailable("Wait for the sync service to connect".into())
-            })?;
-        crate::jobs::check_issues(std::path::Path::new(mount), &paths, &state)
-            .map_err(|e| Error::Failed(e.to_string()))?;
-        self.jobs
-            .start(self.socket.clone(), mount.into(), paths, operation)
-            .map_err(|e| Error::Failed(e.to_string()))
+            .ok_or_else(|| Error::DaemonUnavailable("Wait for the sync service to connect".into()))?
+            .to_owned();
+        let socket = self.socket.clone();
+        let jobs = Arc::clone(&self.jobs);
+        blocking::unblock(move || {
+            crate::jobs::check_issues(std::path::Path::new(&mount), &paths, &state)?;
+            jobs.start(socket, mount.into(), paths, operation)
+        })
+        .await
+        .map_err(|e| Error::Failed(e.to_string()))
     }
 
     async fn cancel_availability_job(
@@ -872,6 +926,14 @@ impl ControlSurface {
         let status = Arc::clone(&self.enrollment_status);
         let socket = self.socket.clone();
         std::thread::spawn(move || {
+            struct BusyGuard(Arc<AtomicBool>);
+            impl Drop for BusyGuard {
+                fn drop(&mut self) {
+                    // Release pairs with Acquire CAS in `begin_enrollment`.
+                    self.0.store(false, Ordering::Release);
+                }
+            }
+            let _guard = BusyGuard(busy);
             let config = auth_config(client_id);
             let outcome = enrollment
                 .complete(|refresh| store_enrolled_credential(&config, refresh))
@@ -895,7 +957,6 @@ impl ControlSurface {
             } else if let Ok(mut status) = status.lock() {
                 *status = "complete".to_owned();
             }
-            busy.store(false, Ordering::SeqCst);
         });
         Ok(url)
     }
@@ -1073,7 +1134,12 @@ pub fn publish_desktop(
     let job = surface.jobs.snapshot();
     if surface.last_job != job {
         surface.last_job = job.clone();
-        zbus::block_on(ControlSurface::job_changed(iface.signal_emitter(), &job))?;
+        zbus::block_on(async {
+            surface
+                .availability_job_changed(iface.signal_emitter())
+                .await?;
+            ControlSurface::job_changed(iface.signal_emitter(), &job).await
+        })?;
     }
     if surface.desktop_state == state {
         return Ok(());

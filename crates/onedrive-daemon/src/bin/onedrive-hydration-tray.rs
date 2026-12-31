@@ -13,7 +13,14 @@ fn usage() -> ! {
 }
 
 fn spawn_xdg_open(arg: &std::ffi::OsStr, label: &str) {
-    match std::process::Command::new("xdg-open").arg(arg).spawn() {
+    match std::process::Command::new("xdg-open")
+        .arg("--")
+        .arg(arg)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
         Ok(mut child) => {
             std::thread::spawn(move || {
                 let _ = child.wait();

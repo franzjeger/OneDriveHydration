@@ -176,15 +176,21 @@ impl Jobs {
 
         let jobs = Arc::clone(self);
         std::thread::spawn(move || {
+            struct RunningGuard(Arc<Jobs>);
+            impl Drop for RunningGuard {
+                fn drop(&mut self) {
+                    let mut state = self.0.lock_state();
+                    // Acquire pairs with `cancel()` Release store.
+                    state.cancelled = self.0.cancel.load(Ordering::Acquire);
+                    state.running = false;
+                    drop(state);
+                    self.0.wakeup.notify();
+                }
+            }
+            let _guard = RunningGuard(Arc::clone(&jobs));
             if let Err(e) = jobs.run(&socket, &root, selected, &operation) {
                 jobs.error(e.to_string());
             }
-            let mut state = jobs.lock_state();
-            // Acquire pairs with `cancel()` Release store.
-            state.cancelled = jobs.cancel.load(Ordering::Acquire);
-            state.running = false;
-            drop(state);
-            jobs.wakeup.notify();
         });
         Ok(())
     }
@@ -242,12 +248,19 @@ impl Jobs {
             if path.is_dir() {
                 if operation == "keep" {
                     let reply = control_request(socket, &format!("pending {relative}"))?;
-                    if reply.starts_with("error:") {
+                    if reply.starts_with("error:") || reply.starts_with("unknown command:") {
                         self.error(format!("{relative}: {reply}"));
                         continue;
                     }
                     for child in reply.lines().filter(|p| !p.is_empty()) {
-                        let child = root.join(child).canonicalize()?;
+                        let child = match root.join(child).canonicalize() {
+                            Ok(p) => p,
+                            Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                            Err(e) => {
+                                self.error(format!("{child}: {e}"));
+                                continue;
+                            }
+                        };
                         if !child.starts_with(&path) {
                             return Err(io::Error::other(
                                 "Daemon returned an item outside the selected folder",
@@ -267,7 +280,11 @@ impl Jobs {
         self.lock_state().total = files.len();
         self.wakeup.notify();
 
-        let ctl = std::env::current_exe()?.with_file_name("onedrive-hydrationctl");
+        let ctl = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|d| d.join("onedrive-hydrationctl")))
+            .filter(|candidate| candidate.is_file())
+            .unwrap_or_else(|| PathBuf::from("onedrive-hydrationctl"));
         for path in files {
             if self.cancel.load(Ordering::Acquire) {
                 break;
@@ -324,33 +341,34 @@ impl Jobs {
                 // read is simultaneously hydrating on `hydrationd`), matching the
                 // standalone Dolphin wrapper behavior.
                 let mut attempt = 0u32;
-                loop {
-                    let out = std::process::Command::new(&ctl)
-                        .arg("hydrate")
-                        .arg(&path)
-                        .output()
-                        .map(|out| {
-                            String::from_utf8_lossy(if out.stdout.is_empty() {
-                                &out.stderr
-                            } else {
-                                &out.stdout
-                            })
-                            .trim()
-                            .to_owned()
-                        });
-                    let rendered = match out {
-                        Ok(r) => r,
+                let mut cancelled_in_flight = false;
+                let res = loop {
+                    if self.cancel.load(Ordering::Acquire) {
+                        cancelled_in_flight = true;
+                        break String::new();
+                    }
+                    let rendered = match self.run_hydrate_cancellable(&ctl, &path) {
+                        Ok(Some(r)) => r,
+                        Ok(None) => {
+                            cancelled_in_flight = true;
+                            break String::new();
+                        }
                         Err(e) => break e.to_string(),
                     };
                     if rendered == BUSY_EIO_REPLY && attempt < BUSY_EIO_RETRIES {
                         attempt += 1;
                         if !self.sleep_cancellable(Duration::from_secs(1)) {
-                            break rendered;
+                            cancelled_in_flight = true;
+                            break String::new();
                         }
                         continue;
                     }
                     break rendered;
+                };
+                if cancelled_in_flight {
+                    break;
                 }
+                res
             };
             let prefix = if operation == "keep" {
                 "hydrated "
@@ -365,7 +383,8 @@ impl Jobs {
             if operation == "free" && reply.trim() == "kept: AlreadyDehydrated" {
                 // A concurrent eviction reached the same safe end state.
             } else if let Some(bytes) = bytes {
-                self.lock_state().bytes += bytes;
+                let mut st = self.lock_state();
+                st.bytes = st.bytes.saturating_add(bytes);
             } else {
                 self.error(format!("{relative}: {reply}"));
             }
@@ -373,6 +392,40 @@ impl Jobs {
             self.wakeup.notify();
         }
         Ok(())
+    }
+
+    /// Spawn `onedrive-hydrationctl hydrate -- <path>` and poll `try_wait()` so
+    /// user cancellation terminates a large download promptly instead of hanging.
+    fn run_hydrate_cancellable(&self, ctl: &Path, path: &Path) -> io::Result<Option<String>> {
+        use std::io::Read;
+        let mut child = std::process::Command::new(ctl)
+            .arg("hydrate")
+            .arg("--")
+            .arg(path)
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()?;
+        loop {
+            if self.cancel.load(Ordering::Acquire) {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Ok(None);
+            }
+            if child.try_wait()?.is_some() {
+                let mut stdout = Vec::new();
+                let mut stderr = Vec::new();
+                if let Some(mut out) = child.stdout.take() {
+                    let _ = out.read_to_end(&mut stdout);
+                }
+                if let Some(mut err) = child.stderr.take() {
+                    let _ = err.read_to_end(&mut stderr);
+                }
+                let raw = if stdout.is_empty() { &stderr } else { &stdout };
+                return Ok(Some(String::from_utf8_lossy(raw).trim().to_owned()));
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
     }
 }
 

@@ -34,8 +34,10 @@ pub fn sample(cache: SharedTokenCache, mount: &Path) -> io::Result<serde_json::V
     );
     if let Ok(path) = std::ffi::CString::new(mount.as_os_str().as_bytes()) {
         let mut stats = std::mem::MaybeUninit::<libc::statvfs>::uninit();
-        // statvfs inspects filesystem capacity; it never opens placeholder data.
+        // SAFETY: `path` is NUL-terminated and `stats` is valid writable `statvfs` storage.
+        // `statvfs` inspects filesystem capacity; it never opens placeholder data.
         if unsafe { libc::statvfs(path.as_ptr(), stats.as_mut_ptr()) } == 0 {
+            // SAFETY: `statvfs` returned 0, guaranteeing `stats` is initialized.
             let stats = unsafe { stats.assume_init() };
             map.insert(
                 "disk_available".into(),
@@ -47,18 +49,35 @@ pub fn sample(cache: SharedTokenCache, mount: &Path) -> io::Result<serde_json::V
 }
 
 pub fn serve(cache: SharedTokenCache, mount: std::path::PathBuf, path: std::path::PathBuf) {
+    let mut seq: u64 = 0;
     loop {
+        seq = seq.wrapping_add(1);
         let update = || -> io::Result<()> {
             let profile = sample(Arc::clone(&cache), &mount)?;
-            let tmp = path.with_extension("tmp");
+            let mut tmp_name = path
+                .file_name()
+                .map(|n| n.to_os_string())
+                .unwrap_or_default();
+            tmp_name.push(format!(".tmp.{}.{seq}", std::process::id()));
+            let tmp = path.with_file_name(tmp_name);
             let mut file = std::fs::OpenOptions::new()
-                .create(true)
-                .truncate(true)
+                .create_new(true)
                 .write(true)
                 .mode(0o600)
                 .open(&tmp)?;
-            file.write_all(&serde_json::to_vec(&profile)?)?;
-            std::fs::rename(tmp, &path)
+            let write_res = (|| -> io::Result<()> {
+                file.write_all(&serde_json::to_vec(&profile)?)?;
+                file.sync_all()
+            })();
+            if let Err(e) = write_res {
+                drop(file);
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+            drop(file);
+            std::fs::rename(&tmp, &path).inspect_err(|_| {
+                let _ = std::fs::remove_file(&tmp);
+            })
         };
         if let Err(error) = update() {
             eprintln!("onedrive-hydration: could not refresh account details: {error}");

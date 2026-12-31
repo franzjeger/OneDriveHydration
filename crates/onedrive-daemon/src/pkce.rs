@@ -134,8 +134,9 @@ impl BrowserEnrollment {
                 Err(e) => return Err(e),
             };
             candidate.set_nonblocking(false)?;
-            let read_budget = remaining
-                .min(Duration::from_secs(5))
+            let conn_deadline = deadline.min(Instant::now() + Duration::from_secs(5));
+            let read_budget = conn_deadline
+                .saturating_duration_since(Instant::now())
                 .max(Duration::from_millis(50));
             candidate.set_read_timeout(Some(read_budget))?;
             candidate.set_write_timeout(Some(Duration::from_secs(10)))?;
@@ -143,7 +144,7 @@ impl BrowserEnrollment {
             // Tolerate browser TCP preconnects (immediate EOF or idle socket)
             // and ancillary requests such as `/favicon.ico` so a speculative
             // connection never aborts the user's real OAuth redirect.
-            let target = match read_request_target(&mut candidate) {
+            let target = match read_request_target(&mut candidate, conn_deadline) {
                 Ok(Some(t)) => t,
                 Ok(None) => continue,
                 Err(e)
@@ -168,22 +169,31 @@ impl BrowserEnrollment {
         };
         let fields = parse_query(&query)?;
 
-        if one(&fields, "state")? != Some(self.state.as_str()) {
-            respond(
+        let state_ok = one(&fields, "state")?.is_some_and(|got| {
+            let a = got.as_bytes();
+            let b = self.state.as_bytes();
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b.iter())
+                    .fold(0u8, |acc, (&x, &y)| acc | (x ^ y))
+                    == 0
+        });
+        if !state_ok {
+            let _ = respond(
                 &mut stream,
                 400,
                 "This response did not belong to the current sign-in.",
-            )?;
+            );
             return Err(callback_error(
                 "the browser redirect state did not match this enrollment",
             ));
         }
         if let Some(error) = one(&fields, "error")? {
-            respond(
+            let _ = respond(
                 &mut stream,
                 400,
                 "Sign-in was not completed. Return to the application.",
-            )?;
+            );
             let description = one(&fields, "error_description")?.unwrap_or("no description");
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
@@ -197,11 +207,11 @@ impl BrowserEnrollment {
         let code = match one(&fields, "code")? {
             Some(code) => code,
             None => {
-                respond(
+                let _ = respond(
                     &mut stream,
                     400,
                     "The sign-in response contained no authorization code.",
-                )?;
+                );
                 return Err(callback_error(
                     "the browser redirect contained neither an authorization code nor an error",
                 ));
@@ -229,11 +239,11 @@ impl BrowserEnrollment {
             }
         };
         if let Some(error) = response.error {
-            respond(
+            let _ = respond(
                 &mut stream,
                 400,
                 "Microsoft refused the token exchange. Return to OneDrive Hydration for details.",
-            )?;
+            );
             return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 format!(
@@ -251,11 +261,11 @@ impl BrowserEnrollment {
         let refresh = match response.refresh_token {
             Some(refresh) => RefreshToken::new(refresh),
             None => {
-                respond(
+                let _ = respond(
                     &mut stream,
                     400,
                     "Microsoft returned no reusable sign-in. Return to OneDrive Hydration for details.",
-                )?;
+                );
                 return Err(io::Error::new(
                 io::ErrorKind::PermissionDenied,
                 "Microsoft token exchange returned no refresh token; verify offline_access consent and the public-client redirect registration",
@@ -270,11 +280,14 @@ impl BrowserEnrollment {
             );
             return Err(error);
         }
-        respond(
+        // Best-effort browser acknowledgment: the token is already durably
+        // stored in Secret Service, so a closed tab must never abort enrollment
+        // or suppress daemon restart notification.
+        let _ = respond(
             &mut stream,
             200,
             "Sign-in completed and was stored securely. You can close this tab.",
-        )?;
+        );
         Ok(response.scope)
     }
 
@@ -291,11 +304,28 @@ impl BrowserEnrollment {
 }
 
 pub fn open_browser(url: &str) -> io::Result<()> {
-    match Command::new("xdg-open").arg(url).status() {
-        Ok(status) if status.success() => Ok(()),
-        Ok(status) => Err(io::Error::other(format!(
-            "xdg-open exited with {status}; open the printed URL manually"
-        ))),
+    if !url.starts_with("https://") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to open non-HTTPS sign-in URL",
+        ));
+    }
+    // Spawn asynchronously and reap on a helper thread so blocking `xdg-open`
+    // implementations never deadlock before `enrollment.complete()` calls `accept()`.
+    match Command::new("xdg-open")
+        .arg("--")
+        .arg(url)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+    {
+        Ok(mut child) => {
+            std::thread::spawn(move || {
+                let _ = child.wait();
+            });
+            Ok(())
+        }
         Err(e) if e.kind() == io::ErrorKind::NotFound => Err(io::Error::new(
             io::ErrorKind::NotFound,
             "xdg-open is not installed; open the printed URL manually",
@@ -305,7 +335,16 @@ pub fn open_browser(url: &str) -> io::Result<()> {
 }
 
 fn exchange_code(url: &str, fields: &[(&str, &str)]) -> io::Result<TokenResponse> {
+    let tls = ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::Rustls)
+        .root_certs(ureq::tls::RootCerts::WebPki)
+        .disable_verification(false)
+        .build();
     let config = ureq::Agent::config_builder()
+        .tls_config(tls)
+        .https_only(true)
+        .max_redirects(0)
+        .max_redirects_will_error(false)
         .timeout_global(Some(Duration::from_secs(60)))
         .http_status_as_error(false)
         .build();
@@ -383,10 +422,21 @@ fn one<'a>(fields: &'a [(String, String)], key: &str) -> io::Result<Option<&'a s
     Ok(first)
 }
 
-fn read_request_target(stream: &mut TcpStream) -> io::Result<Option<String>> {
+fn read_request_target(
+    stream: &mut TcpStream,
+    conn_deadline: Instant,
+) -> io::Result<Option<String>> {
     let mut request = Vec::new();
     let mut chunk = [0_u8; 1024];
     while !request.windows(4).any(|w| w == b"\r\n\r\n") {
+        let now = Instant::now();
+        if now >= conn_deadline {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "loopback callback connection exceeded total deadline",
+            ));
+        }
+        let _ = stream.set_read_timeout(Some(conn_deadline - now));
         let count = stream.read(&mut chunk)?;
         if count == 0 {
             if request.is_empty() {

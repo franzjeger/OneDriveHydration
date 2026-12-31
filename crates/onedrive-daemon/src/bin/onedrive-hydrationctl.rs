@@ -26,11 +26,11 @@ fn setup_wizard_candidates(
     home: Option<&std::path::Path>,
 ) -> Vec<PathBuf> {
     let mut out = Vec::new();
-    if let Some(data_home) = xdg_data_home {
+    if let Some(data_home) = xdg_data_home.filter(|p| p.is_absolute()) {
         out.push(data_home.join(
             "plasma/plasmoids/io.github.franzjeger.OneDriveHydration/contents/ui/SetupWizard.qml",
         ));
-    } else if let Some(h) = home {
+    } else if let Some(h) = home.filter(|p| p.is_absolute()) {
         out.push(
             h.join(".local/share/plasma/plasmoids/io.github.franzjeger.OneDriveHydration/contents/ui/SetupWizard.qml"),
         );
@@ -116,12 +116,23 @@ fn parse(positional: &[String]) -> Action {
 /// An already-resident file therefore reports `0`.
 fn hydrate(path: &str) -> io::Result<u64> {
     use std::io::Read;
-    use std::os::unix::fs::MetadataExt;
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 
-    let held = |p: &str| -> io::Result<u64> { Ok(std::fs::metadata(p)?.blocks() * 512) };
-    let before = held(path)?;
+    // Open once without following symlinks and verify regular file on the open
+    // descriptor, preventing FIFO hangs, symlink escapes, and inode TOCTOU.
+    let mut file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(path)?;
+    let before_meta = file.metadata()?;
+    if !before_meta.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "refusing to hydrate a non-regular file",
+        ));
+    }
+    let before = before_meta.blocks().saturating_mul(512);
 
-    let mut file = std::fs::File::open(path)?;
     // READAHEAD-sized blocks: large enough not to make a syscall per page, and it
     // does not change how much the helper fetches per event either way.
     let mut buf = vec![0u8; 8 * 1024 * 1024];
@@ -131,27 +142,24 @@ fn hydrate(path: &str) -> io::Result<u64> {
             _ => continue,
         }
     }
-    drop(file);
-
-    let after = held(path)?;
+    let after = file.metadata()?.blocks().saturating_mul(512);
     Ok(after.saturating_sub(before))
 }
 
 fn main() -> io::Result<()> {
-    // The Rust runtime masks SIGPIPE, so `status | head -1` ends not in the
-    // quiet death every other line-printing tool gets but in a panic from
-    // inside println! ("failed printing to stdout: Broken pipe", measured
-    // 2026-08-25). This binary's stdout is a pipe more often than a terminal —
-    // the Dolphin wrappers read its replies — and a reader that closes early
-    // is asking us to stop, not a bug to report. Restore the default before
-    // the first print.
+    // SAFETY: Restoring default `SIGPIPE` disposition at single-threaded process startup.
     unsafe { libc::signal(libc::SIGPIPE, libc::SIG_DFL) };
 
     let mut args = std::env::args().skip(1);
     let mut socket = None;
     let mut positional = Vec::new();
+    let mut literal_only = false;
     while let Some(arg) = args.next() {
-        if arg == "--socket" {
+        if !literal_only && arg == "--" {
+            literal_only = true;
+            continue;
+        }
+        if !literal_only && arg == "--socket" {
             socket = Some(PathBuf::from(args.next().unwrap_or_else(|| usage())));
         } else {
             positional.push(arg);
@@ -183,24 +191,32 @@ fn main() -> io::Result<()> {
 
     if is_setup {
         let exe = std::env::current_exe()?;
-        let xdg = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
-        let home = std::env::var_os("HOME").map(PathBuf::from);
+        let xdg = std::env::var_os("XDG_DATA_HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute());
+        let home = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute());
         let Some(script) = resolve_setup_wizard_qml(&exe, xdg.as_deref(), home.as_deref()) else {
             eprintln!(
                 "error: SetupWizard.qml could not be found under installed plasmoid or packaging paths"
             );
             std::process::exit(1);
         };
-        let qml_runner = ["/usr/lib/qt6/bin/qml", "qml6"]
+        let qml_runner = ["/usr/lib/qt6/bin/qml", "/usr/bin/qml6", "qml6"]
             .into_iter()
             .find(|bin| {
-                std::path::Path::new(bin).is_file()
-                    || std::process::Command::new(bin)
+                let p = std::path::Path::new(bin);
+                if p.is_absolute() {
+                    p.is_file()
+                } else {
+                    std::process::Command::new(bin)
                         .arg("--version")
                         .stdout(std::process::Stdio::null())
                         .stderr(std::process::Stdio::null())
                         .status()
-                        .is_ok()
+                        .is_ok_and(|s| s.success())
+                }
             })
             .unwrap_or("qml6");
         let status = std::process::Command::new(qml_runner)

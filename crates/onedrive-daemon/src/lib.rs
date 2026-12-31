@@ -7,8 +7,8 @@ pub mod tray;
 
 use hydration_graph::auth::{AuthConfig, CredentialStore, RefreshToken, TokenCache};
 use hydration_graph::{
-    DriveId, FileCredentialStore, GraphTokens, Method, MonotonicClock, Reply, Request,
-    SharedCredentialStore, SharedTokenCache, Transport,
+    DriveId, GraphTokens, Method, MonotonicClock, Reply, Request, SharedCredentialStore,
+    SharedTokenCache, Transport,
 };
 use serde::Deserialize;
 use std::fs;
@@ -40,7 +40,33 @@ pub fn auth_config(client_id: String) -> AuthConfig {
 
 const CREDENTIAL_SERVICE: &str = "io.github.franzjeger.OneDriveHydration";
 
+pub(crate) fn stream_peer_same_uid(stream: &UnixStream) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: u32::MAX,
+        gid: u32::MAX,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: `stream` is a live AF_UNIX fd and `cred` is properly sized `ucred`.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast::<libc::c_void>(),
+            &mut len,
+        )
+    };
+    if rc != 0 || len as usize != std::mem::size_of::<libc::ucred>() {
+        return false;
+    }
+    // SAFETY: `geteuid` has no preconditions.
+    cred.uid == unsafe { libc::geteuid() }
+}
+
 pub fn runtime_socket(file_name: &str) -> io::Result<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
     let dir = std::env::var_os("XDG_RUNTIME_DIR").ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
@@ -48,14 +74,25 @@ pub fn runtime_socket(file_name: &str) -> io::Result<PathBuf> {
         )
     })?;
     let dir = PathBuf::from(dir);
-    if !dir.is_absolute() || !dir.is_dir() {
+    if !dir.is_absolute() {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
             "XDG_RUNTIME_DIR is not an absolute existing directory",
         ));
     }
+    let meta = fs::symlink_metadata(&dir)?;
+    // SAFETY: `geteuid` has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    if !meta.is_dir() || meta.uid() != euid || (meta.mode() & 0o077) != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "XDG_RUNTIME_DIR is not an owner-only 0700 directory",
+        ));
+    }
     Ok(dir.join(file_name))
 }
+
+const MAX_CONTROL_REPLY_BYTES: u64 = 16 * 1024 * 1024;
 
 pub fn control_request(socket: &Path, command: &str) -> io::Result<String> {
     if command.is_empty() || command.chars().any(|c| matches!(c, '\n' | '\r' | '\0')) {
@@ -65,20 +102,36 @@ pub fn control_request(socket: &Path, command: &str) -> io::Result<String> {
         ));
     }
     let mut stream = UnixStream::connect(socket)?;
+    if !stream_peer_same_uid(&stream) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "control socket peer does not match current user UID",
+        ));
+    }
     let timeout = Some(Duration::from_secs(10));
     stream.set_read_timeout(timeout)?;
     stream.set_write_timeout(timeout)?;
     stream.write_all(command.as_bytes())?;
     stream.write_all(b"\n")?;
     stream.shutdown(std::net::Shutdown::Write)?;
-    let mut reply = String::new();
-    stream.read_to_string(&mut reply)?;
-    if reply.is_empty() {
+    let mut buf = Vec::new();
+    std::io::Read::by_ref(&mut stream)
+        .take(MAX_CONTROL_REPLY_BYTES + 1)
+        .read_to_end(&mut buf)?;
+    if buf.len() as u64 > MAX_CONTROL_REPLY_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "daemon control reply exceeded safety cap",
+        ));
+    }
+    if buf.is_empty() {
         return Err(io::Error::new(
             io::ErrorKind::UnexpectedEof,
             "the daemon closed the control connection without a reply",
         ));
     }
+    let reply =
+        String::from_utf8(buf).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     Ok(reply.trim_end_matches(['\n', '\r']).to_owned())
 }
 
@@ -107,7 +160,15 @@ impl KeyringBackend {
 impl SecretBackend for KeyringBackend {
     fn load(&self) -> io::Result<Option<String>> {
         match self.0.get_password() {
-            Ok(value) => Ok(Some(value)),
+            Ok(value) => {
+                if value.trim().is_empty() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "stored OneDrive credential in Linux Secret Service is empty",
+                    ));
+                }
+                Ok(Some(value))
+            }
             // Authoritative: the store answered, and the answer is "no such
             // credential". Mapped to None — signed out — never to an error,
             // and never retried; only a store that *cannot answer* is worth
@@ -344,49 +405,71 @@ pub fn store_enrolled_credential(config: &AuthConfig, refresh: &RefreshToken) ->
 /// few `invalid_grant`s and a visible "sign-in required", which is the same
 /// recovery path and loses nothing.
 fn migrate_legacy_credential(store: &dyn CredentialStore, legacy_path: &Path) -> io::Result<()> {
-    if !legacy_path.exists() {
-        return Ok(());
-    }
-    let metadata = fs::symlink_metadata(legacy_path)?;
-    if !metadata.file_type().is_file()
-        || metadata.file_type().is_symlink()
-        || metadata.permissions().mode() & 0o077 != 0
+    use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
+
+    // Open directly with `O_NOFOLLOW | O_NONBLOCK` so there is no lstat->open
+    // symlink/FIFO race and dangling symlinks fail closed instead of being skipped.
+    let mut file = match fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC | libc::O_NONBLOCK)
+        .open(legacy_path)
     {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(()),
+        Err(e) if e.raw_os_error() == Some(libc::ELOOP) => {
+            return Err(io::Error::new(
+                io::ErrorKind::PermissionDenied,
+                "legacy credential is a symlink, refusing",
+            ));
+        }
+        Err(e) => return Err(e),
+    };
+    let metadata = file.metadata()?;
+    // SAFETY: `geteuid` has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    if !metadata.is_file() || metadata.uid() != euid || (metadata.mode() & 0o077) != 0 {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "legacy credential is not a private regular file",
+            "legacy credential is not an owner-only private regular file",
         ));
     }
-    let Some(refresh) = FileCredentialStore::new(legacy_path).load()? else {
+    const MAX_LEGACY_CRED_BYTES: u64 = 64 * 1024;
+    let mut raw = Vec::new();
+    std::io::Read::by_ref(&mut file)
+        .take(MAX_LEGACY_CRED_BYTES + 1)
+        .read_to_end(&mut raw)?;
+    if raw.len() as u64 > MAX_LEGACY_CRED_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "legacy credential file exceeded 64 KiB safety limit",
+        ));
+    }
+    let text = String::from_utf8(raw).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
         return Ok(());
-    };
+    }
+    let refresh = RefreshToken::new(trimmed.to_owned());
+    drop(file);
     store.save(&refresh)?;
 
-    // The secure write above completed before plaintext removal. Failing to
-    // remove or durably record the removal is an error, not a silent warning.
+    // The secure write above completed before plaintext removal.
     fs::remove_file(legacy_path)?;
-    let parent = legacy_path.parent().ok_or_else(|| {
-        io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "legacy credential path has no parent",
-        )
-    })?;
+    let parent = match legacy_path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
     fs::File::open(parent)?.sync_all()
 }
 
-/// What the auth-state publisher needs to know about a possible enrollment
-/// file without reading it: is it adoptable, and has it stopped changing?
-///
-/// Metadata only, deliberately. The publisher's job is to notice that a
-/// fresh enrollment exists and restart the daemon so the startup path —
-/// [`migrate_legacy_credential`], the only code that reads credential bytes
-/// — adopts it; a second reader of the credential would be a second thing
-/// to audit. The size/mtime pair is how the publisher tells a settled file
-/// from one the enrollment tool is still writing.
 pub(crate) fn enrollment_snapshot(path: &Path) -> Option<(u64, std::time::SystemTime)> {
+    use std::os::unix::fs::MetadataExt;
     let metadata = fs::symlink_metadata(path).ok()?;
+    // SAFETY: `geteuid` has no preconditions.
+    let euid = unsafe { libc::geteuid() };
     let private_regular = metadata.file_type().is_file()
         && !metadata.file_type().is_symlink()
+        && metadata.uid() == euid
         && metadata.permissions().mode() & 0o077 == 0
         && metadata.len() > 0;
     if !private_regular {
@@ -437,6 +520,7 @@ fn parse_drive_reply(reply: Reply) -> io::Result<DriveProfile> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hydration_graph::FileCredentialStore;
     use std::collections::VecDeque;
     use std::sync::Mutex;
     use std::thread;

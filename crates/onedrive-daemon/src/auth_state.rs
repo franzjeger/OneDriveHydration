@@ -284,7 +284,7 @@ pub fn serve(
         if sampled != health {
             let previous = health.state();
             health = sampled;
-            *current.lock().unwrap() = health;
+            *current.lock().unwrap_or_else(|e| e.into_inner()) = health;
             let state = health.state();
             if state != previous {
                 // The journal is where someone debugging will look; the
@@ -364,6 +364,55 @@ pub fn serve(
 /// everything answered here is a line or an adoption, and a peer that
 /// connects and never speaks is bounded by the read timeout rather than
 /// parking the channel forever.
+fn peer_same_uid(stream: &UnixStream) -> bool {
+    use std::os::fd::AsRawFd;
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: u32::MAX,
+        gid: u32::MAX,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: `stream` is a live AF_UNIX fd and `cred` is properly sized `ucred`.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast::<libc::c_void>(),
+            &mut len,
+        )
+    };
+    if rc != 0 || len as usize != std::mem::size_of::<libc::ucred>() {
+        return false;
+    }
+    // SAFETY: `geteuid` has no preconditions.
+    cred.uid == unsafe { libc::geteuid() }
+}
+
+fn read_bounded_line(
+    reader: &mut BufReader<UnixStream>,
+    max_bytes: usize,
+) -> io::Result<Option<String>> {
+    use std::io::Read;
+    let mut buf = Vec::new();
+    let n = reader
+        .by_ref()
+        .take((max_bytes + 1) as u64)
+        .read_until(b'\n', &mut buf)?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if buf.len() > max_bytes && !buf.ends_with(b"\n") {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "auth socket line exceeded safety cap",
+        ));
+    }
+    String::from_utf8(buf)
+        .map(Some)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
+}
+
 fn accept_loop(
     listener: UnixListener,
     current: &Mutex<CredentialHealth>,
@@ -371,26 +420,32 @@ fn accept_loop(
     restart_requested: &AtomicBool,
 ) {
     for conn in listener.incoming().flatten() {
+        if !peer_same_uid(&conn) {
+            continue;
+        }
         let _ = conn.set_read_timeout(Some(Duration::from_secs(10)));
-        let reader = BufReader::new(match conn.try_clone() {
+        let _ = conn.set_write_timeout(Some(Duration::from_secs(1)));
+        let mut reader = BufReader::new(match conn.try_clone() {
             Ok(c) => c,
             Err(_) => continue,
         });
         let mut out = conn;
-        for l in reader.lines().map_while(Result::ok) {
+        while let Ok(Some(l)) = read_bounded_line(&mut reader, 4 * 1024) {
             let verb = l.trim();
-            let reply = match verb {
-                "status" => status_line(*current.lock().unwrap()),
+            match verb {
+                "status" => {
+                    let reply = status_line(*current.lock().unwrap_or_else(|e| e.into_inner()));
+                    if writeln!(out, "{reply}").is_err() {
+                        break;
+                    }
+                }
                 "watch" => {
-                    // From here the connection is written to and never read;
-                    // it joins the registry the sample loop broadcasts to.
-                    // Over the cap it is dropped without a line — the same
-                    // bare-EOF refusal the control socket uses, which the
-                    // reader side already treats as "retry with backoff".
                     let _ = out.set_read_timeout(None);
-                    let mut conns = watchers.lock().unwrap();
+                    let _ = out.set_write_timeout(Some(Duration::from_secs(1)));
+                    let mut conns = watchers.lock().unwrap_or_else(|e| e.into_inner());
+                    conns.retain(|conn| !peer_gone(conn));
                     if conns.len() < MAX_WATCHERS {
-                        let state = current.lock().unwrap().state();
+                        let state = current.lock().unwrap_or_else(|e| e.into_inner()).state();
                         if writeln!(out, "{}", line(state)).is_ok() {
                             conns.push(out);
                         }
@@ -398,26 +453,30 @@ fn accept_loop(
                     break;
                 }
                 "enrollment-complete" => {
-                    restart_requested.store(true, Ordering::SeqCst);
-                    "restarting to adopt the new sign-in".to_owned()
+                    // Flush the reply BEFORE flagging restart so `adopt()`'s
+                    // process exit cannot race and truncate the peer's response.
+                    let _ = writeln!(out, "restarting to adopt the new sign-in");
+                    let _ = out.flush();
+                    // Release pairs with Acquire swap in `serve()`.
+                    restart_requested.store(true, Ordering::Release);
+                    break;
                 }
                 "" => continue,
-                other => format!("unknown command: {other}"),
-            };
-            if writeln!(out, "{reply}").is_err() {
-                break;
+                other => {
+                    if writeln!(out, "unknown command: {other}").is_err() {
+                        break;
+                    }
+                }
             }
         }
     }
 }
 
-/// Write one line to every watcher, dropping the ones that fail. Rust
-/// ignores `SIGPIPE` at startup, so a dead peer surfaces as `EPIPE` here
-/// rather than as a signal.
+/// Write one line to every watcher, dropping the ones that fail.
 fn broadcast(watchers: &Mutex<Vec<UnixStream>>, line: &str) {
     watchers
         .lock()
-        .unwrap()
+        .unwrap_or_else(|e| e.into_inner())
         .retain_mut(|conn| writeln!(conn, "{line}").is_ok());
 }
 
@@ -425,7 +484,10 @@ fn broadcast(watchers: &Mutex<Vec<UnixStream>>, line: &str) {
 /// write failure; this catches departures during the quiet stretches that
 /// are this socket's normal condition.
 fn cull(watchers: &Mutex<Vec<UnixStream>>) {
-    watchers.lock().unwrap().retain(|conn| !peer_gone(conn));
+    watchers
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .retain(|conn| !peer_gone(conn));
 }
 
 #[cfg(test)]
