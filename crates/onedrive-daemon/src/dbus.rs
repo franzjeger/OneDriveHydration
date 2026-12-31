@@ -660,6 +660,158 @@ impl ControlSurface {
         }
     }
 
+    #[zbus(name = "ListSharePointSites")]
+    async fn list_share_point_sites(
+        &self,
+        query: String,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &zbus::Connection,
+    ) -> Result<String, Error> {
+        self.caller_permitted(&header, connection).await?;
+        if query.contains(['\n', '\r', '\0']) {
+            return Err(Error::InvalidPath(
+                "SharePoint query cannot contain control characters".to_owned(),
+            ));
+        }
+        let socket = self.socket.clone();
+        let reply = blocking::unblock(move || {
+            let trimmed = query.trim();
+            let cmd = if trimmed.is_empty() {
+                "sharepoint_sites".to_owned()
+            } else {
+                format!("sharepoint_sites {trimmed}")
+            };
+            crate::control_request_with_timeout(&socket, &cmd, Duration::from_secs(30))
+        })
+        .await
+        .map_err(|e| Error::Failed(e.to_string()))?;
+        if let Some(err) = reply.strip_prefix("error: ") {
+            Err(Error::Failed(err.to_owned()))
+        } else if reply.starts_with("error:") {
+            Err(Error::Failed(reply))
+        } else {
+            Ok(reply)
+        }
+    }
+
+    #[zbus(name = "ListSharePointDrives")]
+    async fn list_share_point_drives(
+        &self,
+        site_id: String,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &zbus::Connection,
+    ) -> Result<String, Error> {
+        self.caller_permitted(&header, connection).await?;
+        let trimmed = site_id.trim().to_owned();
+        if trimmed.is_empty() || trimmed.contains(['\n', '\r', '\0']) {
+            return Err(Error::InvalidPath(
+                "SharePoint site id cannot be empty or contain control characters".to_owned(),
+            ));
+        }
+        let socket = self.socket.clone();
+        let reply = blocking::unblock(move || {
+            crate::control_request_with_timeout(
+                &socket,
+                &format!("sharepoint_drives {trimmed}"),
+                Duration::from_secs(30),
+            )
+        })
+        .await
+        .map_err(|e| Error::Failed(e.to_string()))?;
+        if let Some(err) = reply.strip_prefix("error: ") {
+            Err(Error::Failed(err.to_owned()))
+        } else if reply.starts_with("error:") {
+            Err(Error::Failed(reply))
+        } else {
+            Ok(reply)
+        }
+    }
+
+    #[zbus(name = "AddSharePointLibrary")]
+    #[allow(clippy::too_many_arguments)]
+    async fn add_share_point_library(
+        &self,
+        site_id: String,
+        site_name: String,
+        drive_id: String,
+        drive_name: String,
+        folder_name: String,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &zbus::Connection,
+    ) -> Result<String, Error> {
+        self.caller_permitted(&header, connection).await?;
+        if self.jobs.is_running() {
+            return Err(Error::Failed(
+                "Finish or cancel the current availability job first".into(),
+            ));
+        }
+        let payload = serde_json::json!({
+            "site_id": site_id.trim(),
+            "site_name": site_name.trim(),
+            "drive_id": drive_id.trim(),
+            "drive_name": drive_name.trim(),
+            "folder_name": (!folder_name.trim().is_empty()).then_some(folder_name.trim()),
+        })
+        .to_string();
+        let socket = self.socket.clone();
+        let reply = blocking::unblock(move || {
+            crate::control_request_with_timeout(
+                &socket,
+                &format!("sharepoint_add {payload}"),
+                Duration::from_secs(30),
+            )
+        })
+        .await
+        .map_err(|e| Error::Failed(e.to_string()))?;
+        if let Some(err) = reply.strip_prefix("error: ") {
+            Err(Error::Failed(err.to_owned()))
+        } else if reply.starts_with("error:") {
+            Err(Error::Failed(reply))
+        } else {
+            self.wakeup.notify();
+            Ok(reply)
+        }
+    }
+
+    #[zbus(name = "RemoveSharePointLibrary")]
+    async fn remove_share_point_library(
+        &self,
+        drive_id: String,
+        #[zbus(header)] header: Header<'_>,
+        #[zbus(connection)] connection: &zbus::Connection,
+    ) -> Result<String, Error> {
+        self.caller_permitted(&header, connection).await?;
+        if self.jobs.is_running() {
+            return Err(Error::Failed(
+                "Finish or cancel the current availability job first".into(),
+            ));
+        }
+        let trimmed = drive_id.trim().to_owned();
+        if trimmed.is_empty() || trimmed.contains(['\n', '\r', '\0']) {
+            return Err(Error::InvalidPath(
+                "SharePoint drive id cannot be empty or contain control characters".to_owned(),
+            ));
+        }
+        let socket = self.socket.clone();
+        let reply = blocking::unblock(move || {
+            crate::control_request_with_timeout(
+                &socket,
+                &format!("sharepoint_remove {trimmed}"),
+                Duration::from_secs(60),
+            )
+        })
+        .await
+        .map_err(|e| Error::Failed(e.to_string()))?;
+        if let Some(err) = reply.strip_prefix("error: ") {
+            Err(Error::Failed(err.to_owned()))
+        } else if reply.starts_with("error:") {
+            Err(Error::Failed(reply))
+        } else {
+            self.wakeup.notify();
+            Ok(reply)
+        }
+    }
+
     async fn start_availability_job(
         &self,
         operation: String,

@@ -1,7 +1,8 @@
 use onedrive_hydration_daemon::auth_state;
-use onedrive_hydration_daemon::{control_request, runtime_socket};
+use onedrive_hydration_daemon::{control_request, control_request_with_timeout, runtime_socket};
 use std::io;
 use std::path::PathBuf;
+use std::time::Duration;
 
 fn usage() -> ! {
     eprintln!(
@@ -11,6 +12,11 @@ fn usage() -> ! {
          onedrive-hydrationctl [--socket <path>] pin <relative-path>\n  \
          onedrive-hydrationctl [--socket <path>] unpin <relative-path>\n  \
          onedrive-hydrationctl [--socket <path>] pending <relative-dir>\n  \
+         onedrive-hydrationctl [--socket <path>] sharepoint list [--json]\n  \
+         onedrive-hydrationctl [--socket <path>] sharepoint sites [query] [--json]\n  \
+         onedrive-hydrationctl [--socket <path>] sharepoint drives <site-id> [--json]\n  \
+         onedrive-hydrationctl [--socket <path>] sharepoint add <site-id> <drive-id> [folder-name]\n  \
+         onedrive-hydrationctl [--socket <path>] sharepoint remove <drive-id>\n  \
          onedrive-hydrationctl hydrate <path>\n  \
          onedrive-hydrationctl setup"
     );
@@ -76,14 +82,91 @@ fn resolve_setup_wizard_qml(
 /// it never becomes a daemon line; this process does the read itself, and takes
 /// a real filesystem path because it opens it directly.
 #[derive(Debug, PartialEq, Eq)]
+enum SharePointAction {
+    List {
+        json: bool,
+    },
+    Sites {
+        query: Option<String>,
+        json: bool,
+    },
+    Drives {
+        site_id: String,
+        json: bool,
+    },
+    Add {
+        site_id: String,
+        drive_id: String,
+        folder_name: Option<String>,
+    },
+    Remove {
+        drive_id: String,
+    },
+}
+
+#[derive(Debug, PartialEq, Eq)]
 enum Action {
     Forward(String),
+    SharePoint(SharePointAction),
     Hydrate(String),
     Setup,
     Usage,
 }
 
 fn parse(positional: &[String]) -> Action {
+    if positional.first().map(String::as_str) == Some("sharepoint") {
+        let mut json = false;
+        let rest: Vec<&str> = positional[1..]
+            .iter()
+            .filter_map(|arg| {
+                if arg == "--json" {
+                    json = true;
+                    None
+                } else {
+                    Some(arg.as_str())
+                }
+            })
+            .collect();
+        return match rest.as_slice() {
+            ["list"] => Action::SharePoint(SharePointAction::List { json }),
+            ["sites"] => Action::SharePoint(SharePointAction::Sites { query: None, json }),
+            ["sites", query] if !query.is_empty() => Action::SharePoint(SharePointAction::Sites {
+                query: Some((*query).to_owned()),
+                json,
+            }),
+            ["drives", site_id] if !site_id.is_empty() => {
+                Action::SharePoint(SharePointAction::Drives {
+                    site_id: (*site_id).to_owned(),
+                    json,
+                })
+            }
+            ["add", site_id, drive_id] if !site_id.is_empty() && !drive_id.is_empty() && !json => {
+                Action::SharePoint(SharePointAction::Add {
+                    site_id: (*site_id).to_owned(),
+                    drive_id: (*drive_id).to_owned(),
+                    folder_name: None,
+                })
+            }
+            ["add", site_id, drive_id, folder_name]
+                if !site_id.is_empty()
+                    && !drive_id.is_empty()
+                    && !folder_name.is_empty()
+                    && !json =>
+            {
+                Action::SharePoint(SharePointAction::Add {
+                    site_id: (*site_id).to_owned(),
+                    drive_id: (*drive_id).to_owned(),
+                    folder_name: Some((*folder_name).to_owned()),
+                })
+            }
+            ["remove", drive_id] if !drive_id.is_empty() && !json => {
+                Action::SharePoint(SharePointAction::Remove {
+                    drive_id: (*drive_id).to_owned(),
+                })
+            }
+            _ => Action::Usage,
+        };
+    }
     match positional {
         [verb] if verb == "status" => Action::Forward("status".to_owned()),
         [verb, path] if verb == "evict" && !path.is_empty() => {
@@ -97,6 +180,143 @@ fn parse(positional: &[String]) -> Action {
         [verb, path] if verb == "hydrate" && !path.is_empty() => Action::Hydrate(path.clone()),
         [verb] if verb == "setup" => Action::Setup,
         _ => Action::Usage,
+    }
+}
+
+fn run_sharepoint(socket: &std::path::Path, action: SharePointAction) -> io::Result<()> {
+    match action {
+        SharePointAction::List { json } => {
+            let reply =
+                control_request_with_timeout(socket, "sharepoint_list", Duration::from_secs(30))?;
+            if reply.starts_with("error:") {
+                eprintln!("{reply}");
+                std::process::exit(1);
+            }
+            if json {
+                println!("{reply}");
+                return Ok(());
+            }
+            let libs: Vec<serde_json::Value> = serde_json::from_str(&reply)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            if libs.is_empty() {
+                println!("No SharePoint libraries are currently synced.");
+                println!("Browse sites with: onedrive-hydrationctl sharepoint sites");
+                return Ok(());
+            }
+            for lib in libs {
+                let folder = lib["folder_name"].as_str().unwrap_or("");
+                let site = lib["site_name"].as_str().unwrap_or("");
+                let drive = lib["drive_name"].as_str().unwrap_or("");
+                let drive_id = lib["drive_id"].as_str().unwrap_or("");
+                println!("SharePoint/{folder}\t({site} / {drive})\tdrive_id={drive_id}");
+            }
+            Ok(())
+        }
+        SharePointAction::Sites { query, json } => {
+            let cmd = match query {
+                Some(q) => format!("sharepoint_sites {q}"),
+                None => "sharepoint_sites".to_owned(),
+            };
+            let reply = control_request_with_timeout(socket, &cmd, Duration::from_secs(30))?;
+            if reply.starts_with("error:") {
+                eprintln!("{reply}");
+                std::process::exit(1);
+            }
+            if json {
+                println!("{reply}");
+                return Ok(());
+            }
+            let sites: Vec<serde_json::Value> = serde_json::from_str(&reply)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            if sites.is_empty() {
+                println!("No SharePoint sites found.");
+                return Ok(());
+            }
+            for site in sites {
+                let name = site["display_name"].as_str().unwrap_or("");
+                let id = site["id"].as_str().unwrap_or("");
+                let url = site["web_url"].as_str().unwrap_or("");
+                println!("{name}\t{id}\t{url}");
+            }
+            Ok(())
+        }
+        SharePointAction::Drives { site_id, json } => {
+            let reply = control_request_with_timeout(
+                socket,
+                &format!("sharepoint_drives {site_id}"),
+                Duration::from_secs(30),
+            )?;
+            if reply.starts_with("error:") {
+                eprintln!("{reply}");
+                std::process::exit(1);
+            }
+            if json {
+                println!("{reply}");
+                return Ok(());
+            }
+            let drives: Vec<serde_json::Value> = serde_json::from_str(&reply)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            if drives.is_empty() {
+                println!("No document libraries found on this SharePoint site.");
+                return Ok(());
+            }
+            for drive in drives {
+                let name = drive["name"].as_str().unwrap_or("");
+                let id = drive["id"].as_str().unwrap_or("");
+                let url = drive["web_url"].as_str().unwrap_or("");
+                println!("{name}\t{id}\t{url}");
+            }
+            Ok(())
+        }
+        SharePointAction::Add {
+            site_id,
+            drive_id,
+            folder_name,
+        } => {
+            let payload = serde_json::json!({
+                "site_id": site_id,
+                "drive_id": drive_id,
+                "folder_name": folder_name,
+            })
+            .to_string();
+            let reply = control_request_with_timeout(
+                socket,
+                &format!("sharepoint_add {payload}"),
+                Duration::from_secs(30),
+            )?;
+            if reply.starts_with("error:") {
+                eprintln!("{reply}");
+                std::process::exit(1);
+            }
+            let added: serde_json::Value = serde_json::from_str(&reply)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            let folder = added["folder_name"].as_str().unwrap_or("");
+            let site = added["site_name"].as_str().unwrap_or("");
+            let drive = added["drive_name"].as_str().unwrap_or("");
+            println!("Added SharePoint library '{site} / {drive}' -> SharePoint/{folder}");
+            Ok(())
+        }
+        SharePointAction::Remove { drive_id } => {
+            let reply = control_request_with_timeout(
+                socket,
+                &format!("sharepoint_remove {drive_id}"),
+                Duration::from_secs(60),
+            )?;
+            if reply.starts_with("error:") {
+                eprintln!("{reply}");
+                std::process::exit(1);
+            }
+            let summary: serde_json::Value = serde_json::from_str(&reply)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
+            let folder = summary["folder_name"].as_str().unwrap_or("");
+            let removed = summary["placeholders_removed"].as_u64().unwrap_or(0);
+            let kept = summary["local_files_kept"].as_u64().unwrap_or(0);
+            println!(
+                "Disconnected SharePoint/{folder} ({removed} online-only placeholder(s) removed, \
+                 {kept} local file(s) kept; nothing deleted in SharePoint)."
+            );
+            Ok(())
+        }
     }
 }
 
@@ -169,6 +389,12 @@ fn main() -> io::Result<()> {
     let mut is_setup = false;
     let command = match parse(&positional) {
         Action::Forward(c) => c,
+        Action::SharePoint(sp_action) => {
+            let socket = socket
+                .map(Ok)
+                .unwrap_or_else(|| runtime_socket("onedrive-hydration.ctl"))?;
+            return run_sharepoint(&socket, sp_action);
+        }
         Action::Hydrate(path) => {
             // Never forwarded — the read is the whole point, and it happens here.
             return match hydrate(&path) {
@@ -315,6 +541,64 @@ mod tests {
         let out = hydrate(p.to_str().unwrap()).unwrap();
         assert_eq!(out, 0, "a fully-resident file should report no new disk");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sharepoint_subcommands_parse_cleanly() {
+        assert_eq!(
+            parse(&v(&["sharepoint", "list"])),
+            Action::SharePoint(SharePointAction::List { json: false })
+        );
+        assert_eq!(
+            parse(&v(&["sharepoint", "list", "--json"])),
+            Action::SharePoint(SharePointAction::List { json: true })
+        );
+        assert_eq!(
+            parse(&v(&["sharepoint", "sites"])),
+            Action::SharePoint(SharePointAction::Sites {
+                query: None,
+                json: false,
+            })
+        );
+        assert_eq!(
+            parse(&v(&["sharepoint", "sites", "Engineering"])),
+            Action::SharePoint(SharePointAction::Sites {
+                query: Some("Engineering".into()),
+                json: false,
+            })
+        );
+        assert_eq!(
+            parse(&v(&["sharepoint", "drives", "contoso.sharepoint.com,1,2"])),
+            Action::SharePoint(SharePointAction::Drives {
+                site_id: "contoso.sharepoint.com,1,2".into(),
+                json: false,
+            })
+        );
+        assert_eq!(
+            parse(&v(&[
+                "sharepoint",
+                "add",
+                "contoso.sharepoint.com,1,2",
+                "b!sp-1",
+                "Team Docs"
+            ])),
+            Action::SharePoint(SharePointAction::Add {
+                site_id: "contoso.sharepoint.com,1,2".into(),
+                drive_id: "b!sp-1".into(),
+                folder_name: Some("Team Docs".into()),
+            })
+        );
+        assert_eq!(
+            parse(&v(&["sharepoint", "remove", "b!sp-1"])),
+            Action::SharePoint(SharePointAction::Remove {
+                drive_id: "b!sp-1".into(),
+            })
+        );
+        assert_eq!(parse(&v(&["sharepoint"])), Action::Usage);
+        assert_eq!(
+            parse(&v(&["sharepoint", "add", "only-site"])),
+            Action::Usage
+        );
     }
 
     #[test]

@@ -34,6 +34,31 @@ TestCase {
         property var excludedFolders: []
         property var transferState: ({})
         function setFolderSelection(paths) { excludedFolders = paths.slice(); }
+        property bool canSharePoint: false
+        property var sharePointLibraries: []
+        property var mockSites: []
+        property var mockDrives: []
+        property string mockSiteError: ""
+        property var addedLibraries: []
+        property var removedDrives: []
+        function openRelativeFolder(relative) {}
+        function listSharePointSites(query, onOk, onErr) {
+            if (mockSiteError !== "") { onErr(mockSiteError); return; }
+            onOk(mockSites);
+        }
+        function listSharePointDrives(siteId, onOk, onErr) { onOk(mockDrives); }
+        function addSharePointLibrary(siteId, siteName, driveId, driveName, folderName, onOk, onErr) {
+            const entry = {site_id: siteId, site_name: siteName, drive_id: driveId, drive_name: driveName, folder_name: folderName || (siteName + " - " + driveName)};
+            addedLibraries.push(entry);
+            sharePointLibraries = sharePointLibraries.concat([entry]);
+            onOk(entry);
+        }
+        function removeSharePointLibrary(driveId, onOk, onErr) {
+            removedDrives.push(driveId);
+            const target = sharePointLibraries.find(l => l.drive_id === driveId);
+            sharePointLibraries = sharePointLibraries.filter(l => l.drive_id !== driveId);
+            onOk({drive_id: driveId, folder_name: target ? target.folder_name : ""});
+        }
         property var queueRows: []
         property var account: ({})
         property var availabilityJob: ({})
@@ -91,6 +116,14 @@ TestCase {
         model.canResolve = false;
         model.excludedFolders = [];
         panel.selectionExpanded = false;
+        panel.sharepointExpanded = false;
+        model.canSharePoint = false;
+        model.sharePointLibraries = [];
+        model.mockSites = [];
+        model.mockDrives = [];
+        model.mockSiteError = "";
+        model.addedLibraries = [];
+        model.removedDrives = [];
         model.syncIssues = [];
         model.account = ({});
         model.exposures = 0;
@@ -358,5 +391,58 @@ TestCase {
         compare(closedCount, 1, "wizard closes after SetFolderSelection succeeds");
 
         wizard.destroy();
+    }
+
+    function test_sharepoint_libraries_browse_add_reauth_and_remove() {
+        model.desktopAvailable = true;
+        model.canSharePoint = true;
+        model.mockSites = [{id: "contoso.sharepoint.com,1,2", display_name: "Engineering", name: "eng", web_url: "https://contoso.sharepoint.com/sites/eng"}];
+        model.mockDrives = [{id: "b!sp-1", name: "Documents", drive_type: "documentLibrary", web_url: ""}];
+
+        panel.sharepointExpanded = true;
+        wait(50);
+
+        const browse = findChild(panel, "browseSharePointButton");
+        verify(browse !== null);
+        browse.clicked();
+        wait(50);
+
+        const selectSite = findChild(panel, "selectSite_contoso.sharepoint.com,1,2");
+        verify(selectSite !== null);
+        selectSite.clicked();
+        wait(50);
+
+        const syncBtn = findChild(panel, "syncDrive_b!sp-1");
+        verify(syncBtn !== null && syncBtn.enabled);
+        syncBtn.clicked();
+        wait(50);
+
+        compare(model.addedLibraries.length, 1);
+        compare(model.sharePointLibraries.length, 1);
+        verify(!syncBtn.enabled, "already-synced drive button must disable");
+
+        // Remove requires explicit confirmation click.
+        const removeBtn = findChild(panel, "removeSharePoint_b!sp-1");
+        verify(removeBtn !== null);
+        removeBtn.clicked();
+        wait(50);
+        compare(model.removedDrives.length, 0);
+        const confirmBtn = findChild(panel, "confirmRemoveSharePoint");
+        verify(confirmBtn !== null && confirmBtn.visible);
+        confirmBtn.clicked();
+        wait(50);
+        compare(model.removedDrives.length, 1);
+        compare(model.sharePointLibraries.length, 0);
+
+        // HTTP 403 / Sites.Read.All error exposes direct re-auth button.
+        model.mockSiteError = "SharePoint site discovery was refused (HTTP 403). Sign in again to grant Sites.Read.All.";
+        const searchBtn = findChild(panel, "sharePointSearchButton");
+        verify(searchBtn !== null);
+        searchBtn.clicked();
+        wait(50);
+        const reauthBtn = findChild(panel, "sharePointReauthButton");
+        verify(reauthBtn !== null && reauthBtn.visible);
+        reauthBtn.clicked();
+        compare(model.enrollmentCalls, 1);
     }
 }

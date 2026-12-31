@@ -12,6 +12,7 @@ ColumnLayout {
     required property var host
     property bool detailsExpanded: false
     property bool selectionExpanded: false
+    property bool sharepointExpanded: false
     spacing: 0
 
     Layout.minimumWidth: Kirigami.Units.gridUnit * 20
@@ -182,6 +183,12 @@ ColumnLayout {
                 Layout.fillWidth: true
                 Layout.margins: Kirigami.Units.largeSpacing
                 sourceComponent: FolderSelection { host: full.host }
+            }
+            Loader {
+                active: full.sharepointExpanded
+                Layout.fillWidth: true
+                Layout.margins: Kirigami.Units.largeSpacing
+                sourceComponent: SharePointLibraries { host: full.host }
             }
             SyncDetails {
                 host: full.host
@@ -369,6 +376,12 @@ ColumnLayout {
                     icon.name: "folder-sync"
                     enabled: full.host.desktopAvailable
                     onTriggered: full.selectionExpanded = !full.selectionExpanded
+                }
+                PlasmaComponents3.MenuItem {
+                    text: full.sharepointExpanded ? "Hide SharePoint libraries" : "SharePoint libraries…"
+                    icon.name: "folder-cloud"
+                    enabled: full.host.canSharePoint
+                    onTriggered: full.sharepointExpanded = !full.sharepointExpanded
                 }
                 PlasmaComponents3.MenuItem {
                     text: "Open OneDrive on the web"

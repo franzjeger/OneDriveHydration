@@ -73,6 +73,40 @@ PlasmoidItem {
     readonly property var transferState: desktopAvailable ? (desktop.transfers || {}) : ({})
     readonly property var excludedFolders: desktopAvailable ? (desktop.selection || []) : []
     function setFolderSelection(paths) { control("SetFolderSelection", [paths]); }
+    readonly property bool canSharePoint: desktopAvailable && desktop.can_sharepoint === true
+    readonly property var sharePointLibraries: (desktopAvailable && Array.isArray(desktop.sharepoint_libraries)) ? desktop.sharepoint_libraries : []
+    function openRelativeFolder(relative) {
+        if (!relative || typeof relative !== "string") return;
+        const clean = relative.replace(/^\/+|\/+$/g, "");
+        if (!clean || clean.split("/").indexOf("..") >= 0 || clean.indexOf("\0") >= 0) return;
+        Qt.openUrlExternally(Status.fileUrl(root.mountPath + "/" + clean));
+    }
+    function listSharePointSites(query, onOk, onErr) {
+        DBus.SessionBus.asyncCall({service: busName, path: objectPath, iface: busName,
+            member: "ListSharePointSites", arguments: [query || ""]}, reply => {
+                try { onOk(JSON.parse(reply.value || "[]")); } catch (_) { onErr("Could not parse SharePoint sites."); }
+            }, reply => { onErr(reply.error.message); });
+    }
+    function listSharePointDrives(siteId, onOk, onErr) {
+        DBus.SessionBus.asyncCall({service: busName, path: objectPath, iface: busName,
+            member: "ListSharePointDrives", arguments: [siteId || ""]}, reply => {
+                try { onOk(JSON.parse(reply.value || "[]")); } catch (_) { onErr("Could not parse SharePoint libraries."); }
+            }, reply => { onErr(reply.error.message); });
+    }
+    function addSharePointLibrary(siteId, siteName, driveId, driveName, folderName, onOk, onErr) {
+        DBus.SessionBus.asyncCall({service: busName, path: objectPath, iface: busName,
+            member: "AddSharePointLibrary", arguments: [siteId || "", siteName || "", driveId || "", driveName || "", folderName || ""]}, reply => {
+                readAll();
+                try { onOk(JSON.parse(reply.value || "{}")); } catch (_) { onOk({}); }
+            }, reply => { onErr(reply.error.message); });
+    }
+    function removeSharePointLibrary(driveId, onOk, onErr) {
+        DBus.SessionBus.asyncCall({service: busName, path: objectPath, iface: busName,
+            member: "RemoveSharePointLibrary", arguments: [driveId || ""]}, reply => {
+                readAll();
+                try { onOk(JSON.parse(reply.value || "{}")); } catch (_) { onOk({}); }
+            }, reply => { onErr(reply.error.message); });
+    }
     readonly property var syncIssues: desktopAvailable ? (desktop.issues || []) : []
     readonly property var queueRows: desktopAvailable ? (desktop.queue || []) : []
     readonly property var account: desktopAvailable ? (desktop.account || {}) : ({})

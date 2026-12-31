@@ -20,7 +20,7 @@ use std::time::{Duration, Instant};
 
 const AUTHORITY: &str = "login.microsoftonline.com";
 const TENANT: &str = "common";
-const SCOPE: &str = "offline_access Files.ReadWrite.All User.Read";
+const SCOPE: &str = "offline_access Files.ReadWrite.All Sites.Read.All User.Read";
 const CALLBACK_LIMIT: usize = 16 * 1024;
 pub const CALLBACK_TIMEOUT: Duration = Duration::from_secs(300);
 

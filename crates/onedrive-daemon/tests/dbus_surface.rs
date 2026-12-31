@@ -495,3 +495,69 @@ fn folder_selection_round_trips_as_a_string_array_and_preserves_daemon_errors() 
     assert!(error.to_string().contains("relative to the OneDrive root"));
     server.join().unwrap();
 }
+
+#[test]
+fn sharepoint_dbus_methods_round_trip_over_control_socket() {
+    let dir = tempfile::tempdir().unwrap();
+    let socket = dir.path().join("sp.ctl");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let server = thread::spawn(move || {
+        for (expected, reply) in [
+            (
+                "sharepoint_sites Engineering",
+                r#"[{"id":"contoso.sharepoint.com,1,2","display_name":"Engineering","name":"eng","web_url":"https://contoso.sharepoint.com/sites/eng"}]"#,
+            ),
+            (
+                "sharepoint_drives contoso.sharepoint.com,1,2",
+                r#"[{"id":"b!sp-1","name":"Documents","drive_type":"documentLibrary","web_url":""}]"#,
+            ),
+            (
+                r#"sharepoint_add {"drive_id":"b!sp-1","drive_name":"Documents","folder_name":"Eng Docs","site_id":"contoso.sharepoint.com,1,2","site_name":"Engineering"}"#,
+                r#"{"site_id":"contoso.sharepoint.com,1,2","site_name":"Engineering","drive_id":"b!sp-1","drive_name":"Documents","folder_name":"Eng Docs"}"#,
+            ),
+            (
+                "sharepoint_remove b!sp-1",
+                r#"{"drive_id":"b!sp-1","folder_name":"Eng Docs","placeholders_removed":3,"local_files_kept":1}"#,
+            ),
+        ] {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut line)
+                .unwrap();
+            assert_eq!(line.trim(), expected);
+            writeln!(stream, "{reply}").unwrap();
+        }
+    });
+    let (_service, client) = served_pair(ControlSurface::new(socket, None));
+    let proxy = tray_proxy(&client);
+
+    let sites: String = proxy
+        .call("ListSharePointSites", &("Engineering",))
+        .unwrap();
+    assert!(sites.contains("Engineering"));
+
+    let drives: String = proxy
+        .call("ListSharePointDrives", &("contoso.sharepoint.com,1,2",))
+        .unwrap();
+    assert!(drives.contains("b!sp-1"));
+
+    let added: String = proxy
+        .call(
+            "AddSharePointLibrary",
+            &(
+                "contoso.sharepoint.com,1,2",
+                "Engineering",
+                "b!sp-1",
+                "Documents",
+                "Eng Docs",
+            ),
+        )
+        .unwrap();
+    assert!(added.contains("Eng Docs"));
+
+    let removed: String = proxy.call("RemoveSharePointLibrary", &("b!sp-1",)).unwrap();
+    assert!(removed.contains("\"placeholders_removed\":3"));
+
+    server.join().unwrap();
+}

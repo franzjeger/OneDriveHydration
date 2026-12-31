@@ -138,10 +138,16 @@ fn the_flyout_dials_the_surface_this_crate_serves() {
     // The documented complement to the signal: one cold read of all the
     // properties when the service (re)appears.
     assert!(qml.contains("\"GetAll\""));
-    // The file action and user-initiated browser enrollment methods.
+    // The file action, user-initiated browser enrollment, and SharePoint methods.
     assert!(qml.contains("\"Evict\""));
     assert!(qml.contains("\"BeginEnrollment\""));
     assert!(qml.contains("\"EnrollmentStatus\""));
+    assert!(qml.contains("\"ListSharePointSites\""));
+    assert!(qml.contains("\"ListSharePointDrives\""));
+    assert!(qml.contains("\"AddSharePointLibrary\""));
+    assert!(qml.contains("\"RemoveSharePointLibrary\""));
+    assert!(read("contents/ui/FullRepresentation.qml").contains("SharePointLibraries"));
+    assert!(read("contents/ui/SharePointLibraries.qml").contains("Sign in to enable SharePoint"));
     assert!(read("contents/ui/FullRepresentation.qml").contains("Sign in"));
     // The named errors the flyout branches on.
     assert!(qml.contains(".Error.Kept"));

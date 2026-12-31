@@ -35,7 +35,9 @@ struct DriveReply {
 }
 
 pub fn auth_config(client_id: String) -> AuthConfig {
-    AuthConfig::public_client(client_id).with_scopes(["Files.ReadWrite.All", "User.Read"])
+    AuthConfig::public_client(client_id)
+        .with_scopes(["Files.ReadWrite.All", "User.Read"])
+        .with_optional_scopes(["Sites.Read.All"])
 }
 
 const CREDENTIAL_SERVICE: &str = "io.github.franzjeger.OneDriveHydration";
@@ -95,6 +97,14 @@ pub fn runtime_socket(file_name: &str) -> io::Result<PathBuf> {
 const MAX_CONTROL_REPLY_BYTES: u64 = 16 * 1024 * 1024;
 
 pub fn control_request(socket: &Path, command: &str) -> io::Result<String> {
+    control_request_with_timeout(socket, command, Duration::from_secs(10))
+}
+
+pub fn control_request_with_timeout(
+    socket: &Path,
+    command: &str,
+    timeout: Duration,
+) -> io::Result<String> {
     if command.is_empty() || command.chars().any(|c| matches!(c, '\n' | '\r' | '\0')) {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -108,7 +118,7 @@ pub fn control_request(socket: &Path, command: &str) -> io::Result<String> {
             "control socket peer does not match current user UID",
         ));
     }
-    let timeout = Some(Duration::from_secs(10));
+    let timeout = Some(timeout);
     stream.set_read_timeout(timeout)?;
     stream.set_write_timeout(timeout)?;
     stream.write_all(command.as_bytes())?;

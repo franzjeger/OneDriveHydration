@@ -11,8 +11,8 @@ rust-version = "1.85"
 base64 = "0.23"
 blocking = "1"
 libc = "0.2"
-hydration-client = { version = "=0.1.0", git = "https://github.com/franzjeger/HydrationAPI", rev = "6ce91a63ab9aa3a7135cda1093d1a7a217261aff" }
-hydration-graph = { version = "=0.1.0", git = "https://github.com/franzjeger/HydrationAPI", rev = "6ce91a63ab9aa3a7135cda1093d1a7a217261aff", features = ["http"] }
+hydration-client = { version = "=0.1.0", git = "https://github.com/franzjeger/HydrationAPI", rev = "a572c4934d10781df46d862265ebd0487b10e319" }
+hydration-graph = { version = "=0.1.0", git = "https://github.com/franzjeger/HydrationAPI", rev = "a572c4934d10781df46d862265ebd0487b10e319", features = ["http"] }
 keyring = { version = "=3.6.3", default-features = false, features = ["sync-secret-service", "crypto-rust"] }
 percent-encoding = "2"
 ring = "0.17"
