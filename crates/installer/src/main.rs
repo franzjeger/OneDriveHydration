@@ -160,6 +160,12 @@ fn main() -> io::Result<()> {
         facts.socket.display()
     );
 
+    let require_client_id = matches!(cli.mode, Mode::Install | Mode::Render);
+    if let Some(bad) = plan::check_facts(&facts, require_client_id) {
+        print_checks(&[bad]);
+        std::process::exit(1);
+    }
+
     if let Mode::Render = cli.mode {
         // Review and drift-detection: print exactly what install would write.
         // The one validation that still applies is the one about this text

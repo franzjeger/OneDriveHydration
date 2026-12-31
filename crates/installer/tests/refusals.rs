@@ -1237,22 +1237,38 @@ fn uninstall_with_unmount_never_stops_the_helper_under_a_live_mount() {
         matches!(a, Action::Run { argv, .. } if argv.join(" ") == "systemctl stop hydrationd.path")
     })
     .expect("must disarm the trigger");
+    let disable_user =
+        pos(&|a| matches!(a, Action::Run { argv, .. } if argv.contains(&"disable".to_string())))
+            .expect("must stop user daemon before umount so mount is not busy");
     let umount = pos(&|a| matches!(a, Action::Run { argv, .. } if argv[0] == "umount"))
         .expect("must unmount");
     let verify = pos(&|a| matches!(a, Action::VerifyUnmounted { .. })).expect("must verify");
+    let stop_helper = pos(&|a| {
+        matches!(
+            a,
+            Action::Run { argv, .. } if argv.join(" ") == "systemctl stop hydrationd.service"
+        )
+    })
+    .expect("must stop helper after verifying unmount so no orphan survives");
     let first_removal =
         pos(&|a| matches!(a, Action::RemoveFile { .. })).expect("must remove units");
 
-    assert!(stop_path < umount, "trigger is disarmed before the unmount");
-    assert!(umount < verify && verify < first_removal);
-    // The one forbidden move: stopping the helper while its mount is up.
+    assert!(stop_path < disable_user, "trigger is disarmed first");
     assert!(
-        !actions.iter().any(|a| matches!(
-            a,
-            Action::Run { argv, .. } if argv.join(" ").contains("stop hydrationd.service")
-        )),
-        "the umount's stop job reaches the helper via RequiresMountsFor=; \
-         stopping it directly would open a fail-open window: {actions:#?}"
+        disable_user < umount,
+        "user daemon stops before umount (hydrationd stays up, fail-closed)"
+    );
+    assert!(
+        umount < verify,
+        "must verify unmount immediately after umount"
+    );
+    assert!(
+        verify < stop_helper,
+        "helper may NEVER be stopped before VerifyUnmounted proves the mount is down: {actions:#?}"
+    );
+    assert!(
+        stop_helper < first_removal,
+        "helper stops before unit files are deleted"
     );
 }
 
@@ -1526,6 +1542,11 @@ fn mount_with_spaces_is_escaped_in_fstab_and_quoted_in_units() {
     let row = probes::find_mount(&rows, &f.mount).expect("mount with space must resolve");
     let line = probes::fstab_suggestion(row);
     assert!(line.contains("/home/u/My\\040OneDrive"), "{line}");
+    assert!(
+        line.contains("subvol=/@my\\040onedrive"),
+        "btrfs subvol must not be double-escaped: {line}"
+    );
+    assert!(!line.contains("\\134040"), "double-escaped subvol: {line}");
     assert_eq!(
         probes::fstab_entry(&line, &f.mount),
         probes::FstabEntry::NoAuto
@@ -1536,6 +1557,70 @@ fn mount_with_spaces_is_escaped_in_fstab_and_quoted_in_units() {
         .text
         .contains("--mount \"/home/u/My OneDrive\""));
     assert!(rendered.user[0].text.contains("--mount \"%h/My OneDrive\""));
+}
+
+#[test]
+fn fstab_automount_and_duplicate_automatic_entries_are_refused() {
+    // `noauto,x-systemd.automount` auto-mounts on first touch before hydrationd starts.
+    let automount =
+        "UUID=aaaa /home/u/OneDrive btrfs subvol=/@onedrive,noauto,x-systemd.automount 0 0\n";
+    assert!(matches!(
+        probes::fstab_entry(automount, Path::new("/home/u/OneDrive")),
+        probes::FstabEntry::Automatic { .. }
+    ));
+
+    // A later automatic line must not be masked by an earlier `noauto` line.
+    let duplicate = "\
+UUID=aaaa /home/u/OneDrive btrfs subvol=/@onedrive,noauto 0 0
+UUID=aaaa /home/u/OneDrive btrfs subvol=/@onedrive,noatime 0 0
+";
+    assert!(matches!(
+        probes::fstab_entry(duplicate, Path::new("/home/u/OneDrive")),
+        probes::FstabEntry::Automatic { .. }
+    ));
+}
+
+#[test]
+fn unescape_rejects_non_octal_sign_prefix_and_single_pass_prevents_token_reexpansion() {
+    assert_eq!(probes::unescape("/home/u/\\+40dir"), "/home/u/\\+40dir");
+    assert_eq!(probes::unescape("/home/u/a\\040b"), "/home/u/a b");
+
+    let tmp = tempfile::tempdir().unwrap();
+    let f = facts("/home/u/@USER@-OneDrive", &payload_dir(tmp.path()));
+    let rendered = units::render(&Templates::default(), &f, Tray::Sni);
+    assert!(
+        rendered.system[0]
+            .text
+            .contains("--mount /home/u/@USER@-OneDrive"),
+        "substituted mount path must not be rescanned for @USER@: {}",
+        rendered.system[0].text
+    );
+}
+
+#[test]
+fn append_fstab_inserts_newline_when_existing_fstab_lacks_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let fstab = tmp.path().join("etc/fstab");
+    std::fs::create_dir_all(fstab.parent().unwrap()).unwrap();
+    std::fs::write(&fstab, "UUID=root / btrfs defaults 0 0").unwrap();
+
+    let actions = vec![Action::AppendFstab {
+        path: fstab.clone(),
+        line: "UUID=od /home/u/OneDrive btrfs subvol=/@od,noauto,nofail 0 0".into(),
+    }];
+    let (_, res) = execute(
+        &actions,
+        ExecMode {
+            write_files: true,
+            run_commands: false,
+        },
+    );
+    res.unwrap();
+    let text = std::fs::read_to_string(&fstab).unwrap();
+    assert!(
+        text.starts_with("UUID=root / btrfs defaults 0 0\n# OneDrive"),
+        "missing trailing newline must not corrupt previous fstab line:\n{text}"
+    );
 }
 
 #[test]

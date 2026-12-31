@@ -15,11 +15,19 @@ case "$output" in
     *) output=$(pwd)/$output ;;
 esac
 
+if [ -n "${CARGO_BUILD_TARGET:-}" ]; then
+    product_bin_dir="$product/target/$CARGO_BUILD_TARGET/release"
+    framework_bin_dir="$framework/target/$CARGO_BUILD_TARGET/release"
+else
+    product_bin_dir="$product/target/release"
+    framework_bin_dir="$framework/target/release"
+fi
+
 stage=$(mktemp -d "${TMPDIR:-/tmp}/onedrive-hydration-release.XXXXXX")
 trap 'rm -rf -- "$stage"' EXIT HUP INT TERM
 payload=$stage/payload
 
-install -d \
+install -d -m 0755 \
     "$payload/bin" \
     "$payload/share/doc/onedrive-hydration" \
     "$payload/share/onedrive-hydration"
@@ -31,12 +39,12 @@ for binary in \
     onedrive-hydration-tray \
     onedrive-hydration-install
 do
-    install -m 0755 "$product/target/release/$binary" "$payload/bin/$binary"
+    install -m 0755 "$product_bin_dir/$binary" "$payload/bin/$binary"
 done
 # The validated installer expects every unit payload in the configured
 # --bin-dir. Keep the privileged helper beside the product binaries rather
 # than inventing a libexec path the installer cannot use.
-install -m 0755 "$framework/target/release/hydrationd" "$payload/bin/hydrationd"
+install -m 0755 "$framework_bin_dir/hydrationd" "$payload/bin/hydrationd"
 
 install -m 0644 \
     "$product/README.md" \
@@ -45,14 +53,22 @@ install -m 0644 \
     "$payload/share/doc/onedrive-hydration/"
 cp -a "$product/docs" "$payload/share/doc/onedrive-hydration/"
 cp -a "$product/packaging" "$payload/share/onedrive-hydration/"
+# Exclude test suites and stray local build directories from the release tarball.
+rm -rf -- \
+    "$payload/share/onedrive-hydration/packaging/plasmoid/tests" \
+    "$payload/share/onedrive-hydration/packaging/dolphin/overlay/tests" \
+    "$payload/share/onedrive-hydration/packaging/dolphin/overlay/build"
+chmod -R u=rwX,go=rX,go-w "$payload/share"
 
 revision=$("$product/tools/hydration-api-rev.sh" "$product/Cargo.lock")
 printf '%s\n' "$revision" > "$payload/share/doc/onedrive-hydration/HYDRATION_API_REVISION"
+chmod 0644 "$payload/share/doc/onedrive-hydration/HYDRATION_API_REVISION"
 (
     cd "$payload"
-    find . -type f ! -name MANIFEST.sha256 -print0 \
-        | sort -z \
+    find . -type f ! -path ./share/doc/onedrive-hydration/MANIFEST.sha256 -print0 \
+        | LC_ALL=C sort -z \
         | xargs -0 sha256sum > share/doc/onedrive-hydration/MANIFEST.sha256
+    chmod 0644 share/doc/onedrive-hydration/MANIFEST.sha256
 )
 
 epoch=${SOURCE_DATE_EPOCH:-0}
@@ -61,7 +77,8 @@ tar \
     --sort=name \
     --mtime="@$epoch" \
     --owner=0 --group=0 --numeric-owner \
-    -czf "$output" -C "$payload" .
+    -cf - -C "$payload" . \
+    | gzip -n > "$output"
 (
     cd "$(dirname "$output")"
     sha256sum "$(basename "$output")"

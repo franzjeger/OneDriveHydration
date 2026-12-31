@@ -30,18 +30,32 @@ pub const MEASURED_NAMESPACE_DIRECTIVES: [&str; 5] = [
 /// scan that stopped at the measured list would wave through `PrivateMounts=`,
 /// whose entire purpose is the namespace. Erring toward refusal is the right
 /// direction for a fail-open hazard.
-pub const DOCUMENTED_NAMESPACE_DIRECTIVES: [&str; 20] = [
+pub const DOCUMENTED_NAMESPACE_DIRECTIVES: [&str; 34] = [
     "PrivateMounts",
     "PrivateDevices",
     "PrivateUsers",
+    "PrivateIPC",
+    "PrivatePIDs",
+    "DynamicUser",
     "ProtectHome",
     "ProtectSystem",
     "ProtectProc",
     "ProcSubset",
     "ProtectKernelLogs",
+    "ProtectControlGroupsEx",
+    "LogNamespace",
+    "NetworkNamespacePath",
+    "JoinsNamespaceOf",
+    "ExtensionImages",
+    "ExtensionDirectories",
+    "MountImages",
+    "RootEphemeral",
     "ReadWritePaths",
     "ReadOnlyPaths",
     "InaccessiblePaths",
+    "ReadWriteDirectories",
+    "ReadOnlyDirectories",
+    "InaccessibleDirectories",
     "ExecPaths",
     "NoExecPaths",
     "BindPaths",
@@ -212,6 +226,26 @@ pub fn quote_systemd_arg(s: &str) -> String {
     out
 }
 
+/// Single-pass `@TOKEN@` expansion so values substituted for one token are
+/// never rescanned as tokens for a later pass.
+fn expand_template(template: &str, replacements: &[(&str, &str)]) -> String {
+    let mut out = String::with_capacity(template.len());
+    let mut rest = template;
+    while let Some(at) = rest.find('@') {
+        out.push_str(&rest[..at]);
+        rest = &rest[at..];
+        if let Some((token, value)) = replacements.iter().find(|(tok, _)| rest.starts_with(tok)) {
+            out.push_str(value);
+            rest = &rest[token.len()..];
+        } else {
+            out.push('@');
+            rest = &rest[1..];
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
 pub fn render(t: &Templates, f: &Facts, tray: Tray) -> Rendered {
     let mount_raw = f.mount.to_string_lossy().into_owned();
     let socket_raw = f.socket.to_string_lossy().into_owned();
@@ -234,27 +268,30 @@ pub fn render(t: &Templates, f: &Facts, tray: Tray) -> Rendered {
     let socket = quote_systemd_arg(&socket_raw);
     let socket_user = quote_systemd_arg(&socket_user_raw);
     let home = quote_systemd_arg(&home_raw);
+    let bin_quoted = quote_systemd_arg(&bin_raw);
+    let uid_str = f.uid.to_string();
     let hydrationd_bin = quote_systemd_arg(&format!("{bin_raw}/hydrationd"));
     let daemon_bin = quote_systemd_arg(&format!("{bin_raw}/onedrive-hydration-daemon"));
     let dbus_bin = quote_systemd_arg(&format!("{bin_raw}/onedrive-hydration-dbus"));
     let tray_bin = quote_systemd_arg(&format!("{bin_raw}/onedrive-hydration-tray"));
 
-    let sub = |template: &str| -> String {
-        template
-            .replace("@BIN@/hydrationd", &hydrationd_bin)
-            .replace("@BIN@/onedrive-hydration-daemon", &daemon_bin)
-            .replace("@BIN@/onedrive-hydration-dbus", &dbus_bin)
-            .replace("@BIN@/onedrive-hydration-tray", &tray_bin)
-            .replace("@USER@", &f.user)
-            .replace("@UID@", &f.uid.to_string())
-            .replace("@HOME@", &home)
-            .replace("@MOUNT_USER@", &mount_user)
-            .replace("@MOUNT@", &mount)
-            .replace("@SOCKET_USER@", &socket_user)
-            .replace("@SOCKET@", &socket)
-            .replace("@CLIENT_ID@", &f.client_id)
-            .replace("@BIN@", &bin_raw)
-    };
+    let replacements: [(&str, &str); 13] = [
+        ("@BIN@/hydrationd", &hydrationd_bin),
+        ("@BIN@/onedrive-hydration-daemon", &daemon_bin),
+        ("@BIN@/onedrive-hydration-dbus", &dbus_bin),
+        ("@BIN@/onedrive-hydration-tray", &tray_bin),
+        ("@USER@", &f.user),
+        ("@UID@", &uid_str),
+        ("@HOME@", &home),
+        ("@MOUNT_USER@", &mount_user),
+        ("@MOUNT@", &mount),
+        ("@SOCKET_USER@", &socket_user),
+        ("@SOCKET@", &socket),
+        ("@CLIENT_ID@", &f.client_id),
+        ("@BIN@", &bin_quoted),
+    ];
+
+    let sub = |template: &str| -> String { expand_template(template, &replacements) };
 
     let mut user = vec![
         UnitFile {

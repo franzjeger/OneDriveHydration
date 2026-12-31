@@ -51,17 +51,19 @@ impl KernelSupport {
 }
 
 fn uname_release() -> Option<String> {
+    // SAFETY: `libc::utsname` is a plain-old-data C struct of char arrays.
     let mut un: libc::utsname = unsafe { std::mem::zeroed() };
+    // SAFETY: `un` is valid writable storage for `uname`.
     if unsafe { libc::uname(&mut un) } != 0 {
         return None;
     }
-    let bytes: Vec<u8> = un
-        .release
-        .iter()
-        .take_while(|&&c| c != 0)
-        .map(|&c| c as u8)
-        .collect();
-    String::from_utf8(bytes).ok()
+    // Guarantee NUL termination regardless of kernel/libc quirks.
+    if let Some(last) = un.release.last_mut() {
+        *last = 0;
+    }
+    // SAFETY: `un.release` is NUL-terminated above; works for both `i8` (x86_64) and `u8` (aarch64).
+    let cstr = unsafe { std::ffi::CStr::from_ptr(un.release.as_ptr()) };
+    cstr.to_str().ok().map(str::to_owned)
 }
 
 /// First two numeric components of a release string, tolerant of the suffixes
@@ -152,12 +154,18 @@ pub fn kernel_precontent_support() -> KernelSupport {
 /// squatting), unlink its directory entry immediately, and test `FAN_PRE_ACCESS`
 /// directly against the open descriptor.
 fn mark_exclusive_probe_file(fd: libc::c_int) -> Result<Option<io::Error>, String> {
-    let mut tmpl = std::env::temp_dir()
+    // Prefer `/tmp` directly rather than untrusted `$TMPDIR` when running as root.
+    let base = if Path::new("/tmp").is_dir() {
+        PathBuf::from("/tmp")
+    } else {
+        std::env::temp_dir()
+    };
+    let mut tmpl = base
         .join("onedrive-hydration-probe-XXXXXX")
         .into_os_string()
         .into_encoded_bytes();
     if tmpl.contains(&0) {
-        return Err("temp_dir contains an interior NUL".to_owned());
+        return Err("probe temp dir contains an interior NUL".to_owned());
     }
     tmpl.push(0);
     // SAFETY: `tmpl` is a mutable NUL-terminated buffer ending in `XXXXXX\0`.
@@ -245,7 +253,10 @@ pub fn unescape(s: &str) -> String {
     let mut out: Vec<u8> = Vec::with_capacity(b.len());
     let mut i = 0;
     while i < b.len() {
-        if b[i] == b'\\' && i + 3 < b.len() {
+        if b[i] == b'\\'
+            && i + 3 < b.len()
+            && b[i + 1..i + 4].iter().all(|&d| (b'0'..=b'7').contains(&d))
+        {
             if let Some(c) = std::str::from_utf8(&b[i + 1..i + 4])
                 .ok()
                 .and_then(|o| u8::from_str_radix(o, 8).ok())
@@ -283,7 +294,9 @@ fn trim_mount_path(s: &str) -> &str {
 pub fn find_mount<'a>(rows: &'a [MountRow], path: &Path) -> Option<&'a MountRow> {
     let raw = path.to_string_lossy();
     let want = trim_mount_path(&raw);
-    rows.iter().find(|r| trim_mount_path(&r.point) == want)
+    // Later rows in `/proc/self/mountinfo` are stacked on top of earlier rows
+    // at the same mount point (overmounts); return the topmost active mount.
+    rows.iter().rfind(|r| trim_mount_path(&r.point) == want)
 }
 
 /// Whether `outer` contains `inner` as a path prefix.
@@ -301,14 +314,23 @@ fn covers(outer: &str, inner: &str) -> bool {
 /// ancestor subtree reaches our files, and so does a bind of one of our
 /// subdirectories somewhere else. Both directions are real bypasses.
 pub fn exposures(rows: &[MountRow], ours: &MountRow) -> Vec<String> {
+    let our_point = trim_mount_path(&ours.point);
     let mut out = Vec::new();
+    let mut same_point_count = 0usize;
     for r in rows {
-        if r.point == ours.point || r.devno != ours.devno {
+        if trim_mount_path(&r.point) == our_point {
+            same_point_count += 1;
+            continue;
+        }
+        if r.devno != ours.devno {
             continue;
         }
         if covers(&r.root, &ours.root) || covers(&ours.root, &r.root) {
             out.push(r.point.clone());
         }
+    }
+    if same_point_count > 1 {
+        out.push(format!("{} (stacked overmount)", ours.point));
     }
     out.sort();
     out.dedup();
@@ -406,17 +428,28 @@ pub fn secret_service_at(user: &str, uid: u32, bus: &Path) -> SecretService {
             ),
         };
     }
+    // SAFETY: `geteuid` has no preconditions and takes no arguments.
     let euid = unsafe { libc::geteuid() };
+    let busctl_bin = if Path::new("/usr/bin/busctl").is_file() {
+        "/usr/bin/busctl"
+    } else {
+        "busctl"
+    };
+    let runuser_bin = if Path::new("/usr/bin/runuser").is_file() {
+        "/usr/bin/runuser"
+    } else {
+        "runuser"
+    };
     let run = |method: &str, arg: Option<&str>| -> Result<String, String> {
         let address = format!("unix:path={}", bus.display());
         let mut cmd;
         if euid == uid {
-            cmd = Command::new("busctl");
+            cmd = Command::new(busctl_bin);
         } else if euid == 0 {
             // Another user's session bus refuses foreign uids at the auth
             // layer; asking as the user, with runuser, is the honest transport.
-            cmd = Command::new("runuser");
-            cmd.arg("-u").arg(user).arg("--").arg("busctl");
+            cmd = Command::new(runuser_bin);
+            cmd.arg("-u").arg(user).arg("--").arg(busctl_bin);
         } else {
             return Err(format!(
                 "cannot ask uid {uid}'s session bus as uid {euid}; run as root (or as {user}) \
@@ -446,9 +479,13 @@ pub fn secret_service_at(user: &str, uid: u32, bus: &Path) -> SecretService {
     };
 
     match run("NameHasOwner", Some("org.freedesktop.secrets")) {
-        Ok(reply) if reply.contains("true") => SecretService::Owned,
+        Ok(reply) if reply.trim() == "b true" => SecretService::Owned,
         Ok(_) => match run("ListActivatableNames", None) {
-            Ok(names) if names.contains("\"org.freedesktop.secrets\"") => {
+            Ok(names)
+                if names
+                    .split_whitespace()
+                    .any(|tok| tok == "\"org.freedesktop.secrets\"") =>
+            {
                 SecretService::Activatable
             }
             Ok(_) => SecretService::Unreachable {
@@ -480,11 +517,14 @@ pub struct Passwd {
 /// `getpwnam_r`, so NSS answers (not just `/etc/passwd`) and other threads'
 /// lookups cannot race ours.
 pub fn resolve_user(name: &str) -> Result<Passwd, String> {
+    const MAX_PASSWD_BUF: usize = 1024 * 1024;
     let c = CString::new(name).map_err(|e| format!("user name {name:?}: {e}"))?;
+    // SAFETY: `libc::passwd` is a plain-old-data C struct.
     let mut pwd: libc::passwd = unsafe { std::mem::zeroed() };
     let mut buf = vec![0u8; 4096];
     loop {
         let mut result: *mut libc::passwd = std::ptr::null_mut();
+        // SAFETY: `c` is NUL-terminated; `pwd`, `buf`, and `result` are valid writable buffers.
         let rc = unsafe {
             libc::getpwnam_r(
                 c.as_ptr(),
@@ -495,7 +535,12 @@ pub fn resolve_user(name: &str) -> Result<Passwd, String> {
             )
         };
         if rc == libc::ERANGE {
-            buf.resize(buf.len() * 2, 0);
+            let Some(next) = buf.len().checked_mul(2).filter(|&n| n <= MAX_PASSWD_BUF) else {
+                return Err(format!(
+                    "user {name:?}: getpwnam_r buffer exceeded {MAX_PASSWD_BUF} bytes"
+                ));
+            };
+            buf.resize(next, 0);
             continue;
         }
         if rc != 0 {
@@ -510,6 +555,12 @@ pub fn resolve_user(name: &str) -> Result<Passwd, String> {
                  and a home directory, and neither can be guessed"
             ));
         }
+        if pwd.pw_dir.is_null() {
+            return Err(format!(
+                "user {name:?} has no home directory (pw_dir is null)"
+            ));
+        }
+        // SAFETY: `result` is non-null and `pwd.pw_dir` was checked non-null and points into `buf`.
         let home = unsafe { std::ffi::CStr::from_ptr(pwd.pw_dir) };
         return Ok(Passwd {
             uid: pwd.pw_uid,
@@ -539,6 +590,7 @@ pub enum FstabEntry {
 pub fn fstab_entry(text: &str, mount: &Path) -> FstabEntry {
     let raw = mount.to_string_lossy();
     let want = trim_mount_path(&raw);
+    let mut saw_noauto = false;
     for line in text.lines() {
         let line = line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -548,19 +600,31 @@ pub fn fstab_entry(text: &str, mount: &Path) -> FstabEntry {
         if f.len() < 4 || trim_mount_path(&unescape(f[1])) != want {
             continue;
         }
-        if f[3].split(',').any(|o| o == "noauto") {
-            return FstabEntry::NoAuto;
+        let opts: Vec<&str> = f[3].split(',').collect();
+        let has_noauto = opts.contains(&"noauto");
+        // `x-systemd.automount` mounts the subvolume on first path touch even
+        // when paired with `noauto`, which exposes unmarked placeholders before
+        // `hydrationd` starts.
+        let has_automount = opts
+            .iter()
+            .any(|&o| o == "x-systemd.automount" || o.starts_with("x-systemd.automount="));
+        if !has_noauto || has_automount {
+            return FstabEntry::Automatic {
+                line: line.to_string(),
+            };
         }
-        return FstabEntry::Automatic {
-            line: line.to_string(),
-        };
+        saw_noauto = true;
     }
-    FstabEntry::Absent
+    if saw_noauto {
+        FstabEntry::NoAuto
+    } else {
+        FstabEntry::Absent
+    }
 }
 
 /// Encode whitespace, backslashes, and `#` using the octal escapes `/etc/fstab`
-/// and `/proc/self/mountinfo` expect (`\040`, `\011`, `\012`, `\134`, `\043`).
-/// Exact inverse of [`unescape`] on printable paths.
+/// and `/proc/self/mountinfo` expect (`\040`, `\011`, `\012`, `\013`, `\014`,
+/// `\015`, `\134`, `\043`). Exact inverse of [`unescape`] on printable paths.
 pub fn escape_fstab(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
@@ -568,6 +632,9 @@ pub fn escape_fstab(s: &str) -> String {
             ' ' => out.push_str("\\040"),
             '\t' => out.push_str("\\011"),
             '\n' => out.push_str("\\012"),
+            '\x0b' => out.push_str("\\013"),
+            '\x0c' => out.push_str("\\014"),
+            '\r' => out.push_str("\\015"),
             '\\' => out.push_str("\\134"),
             '#' => out.push_str("\\043"),
             c => out.push(c),
@@ -590,7 +657,12 @@ pub fn fstab_suggestion(row: &MountRow) -> String {
                 .split(',')
                 .find_map(|o| o.strip_prefix("subvol="))
                 .unwrap_or("/");
-            format!("subvol={},noatime,noauto,nofail", escape_fstab(subvol))
+            // `super_options` is kept raw from mountinfo; unescape first so
+            // spaces (`\040`) are not double-escaped into `\134040`.
+            format!(
+                "subvol={},noatime,noauto,nofail",
+                escape_fstab(&unescape(subvol))
+            )
         }
         _ => "noauto,nofail".to_string(),
     };
@@ -604,14 +676,23 @@ fn stable_device_name(source: &str) -> String {
     let Ok(entries) = std::fs::read_dir(by_uuid) else {
         return source.to_string();
     };
+    // Canonicalize `source` too so device-mapper paths (`/dev/mapper/root` -> `/dev/dm-0`)
+    // match `/dev/disk/by-uuid/*` (`-> ../../dm-0`). If multiple UUID symlinks point to
+    // the same block device (ambiguous), keep `source` rather than guessing nondeterministically.
+    let source_canon = std::fs::canonicalize(source).unwrap_or_else(|_| PathBuf::from(source));
+    let mut matches: Vec<String> = Vec::new();
     for e in entries.flatten() {
         if let Ok(target) = std::fs::canonicalize(e.path()) {
-            if target == Path::new(source) {
-                return format!("UUID={}", e.file_name().to_string_lossy());
+            if target == source_canon {
+                matches.push(e.file_name().to_string_lossy().into_owned());
             }
         }
     }
-    source.to_string()
+    if matches.len() == 1 {
+        format!("UUID={}", matches[0])
+    } else {
+        source.to_string()
+    }
 }
 
 /// The Plasma applet's package id: the name `kpackagetool6 --type Plasma/Applet`

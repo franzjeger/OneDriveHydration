@@ -31,8 +31,13 @@ StartLimitIntervalSec=0
 [Service]
 Type=simple
 ExecStart=@BIN@/hydrationd --mount @MOUNT@ --socket @SOCKET@ --peer-uid @UID@
-Restart=always
+Restart=on-failure
 RestartSec=2
+# Exit 69 (EX_UNAVAILABLE) means the peer socket is gone (user logged out):
+# stay stopped until hydrationd.path sees @SOCKET@ reappear on next login,
+# avoiding a 2-second mount/unmount loop while no user session exists.
+SuccessExitStatus=69
+RestartPreventExitStatus=69
 
 # ---------------------------------------------------------------------------
 # NO MOUNT NAMESPACE. This is the load-bearing constraint of the whole file.
@@ -80,12 +85,19 @@ NoNewPrivileges=yes
 # The network denial, done without a namespace. This process has no business
 # reaching a network, and if it ever tries, that is the incident.
 RestrictAddressFamilies=AF_UNIX
-# Seccomp filters and personality bits — none of these create a namespace.
+# Seccomp filters, cgroup device filter, keyring, and personality bits —
+# none of these create a mount namespace.
+DevicePolicy=closed
+RestrictSUIDSGID=yes
+ProtectClock=yes
+KeyringMode=private
+UMask=0077
 RestrictNamespaces=yes
 RestrictRealtime=yes
 LockPersonality=yes
 MemoryDenyWriteExecute=yes
 SystemCallArchitectures=native
+SystemCallFilter=~@clock @cpu-emulation @debug @module @obsolete @raw-io @reboot @swap @resources
 
 # The supervisor exists to outlive the worker. Letting the kernel pick it as an
 # OOM victim would remove the thing that makes failure safe, at exactly the

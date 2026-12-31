@@ -2,15 +2,19 @@
 set -euo pipefail
 
 lock_file="${1:-Cargo.lock}"
+if [[ ! -r "$lock_file" ]]; then
+    echo "cannot read lock file: $lock_file" >&2
+    exit 1
+fi
 packages=(hydration-client hydration-graph hydration-protocol)
 resolved=""
 
 for package in "${packages[@]}"; do
-    revision="$({
+    revision="$(
         awk -v wanted="$package" '
             /^\[\[package\]\]$/ { in_package = 0 }
             $0 == "name = \"" wanted "\"" { in_package = 1; next }
-            in_package && /^source = "git\+https:\/\/github\.com\/franzjeger\/HydrationAPI/ {
+            in_package && /^source = "git\+https:\/\/github\.com\/franzjeger\/HydrationAPI(\.git)?[?#]/ {
                 source = $0
                 sub(/^.*#/, "", source)
                 sub(/"$/, "", source)
@@ -18,7 +22,7 @@ for package in "${packages[@]}"; do
                 exit
             }
         ' "$lock_file"
-    } || true)"
+    )"
 
     if [[ ! "$revision" =~ ^[0-9a-f]{40}$ ]]; then
         echo "could not resolve $package to a full HydrationAPI commit in $lock_file" >&2
@@ -34,7 +38,7 @@ done
 
 all_revisions="$(
     awk '
-        /^source = "git\+https:\/\/github\.com\/franzjeger\/HydrationAPI/ {
+        /^source = "git\+https:\/\/github\.com\/franzjeger\/HydrationAPI(\.git)?[?#]/ {
             source = $0
             sub(/^.*#/, "", source)
             sub(/"$/, "", source)

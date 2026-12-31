@@ -561,7 +561,7 @@ fn check_binaries(bin_dir: &Path, tray: Tray) -> Check {
     }
 }
 
-fn check_facts(facts: &Facts) -> Option<Check> {
+pub fn check_facts(facts: &Facts, require_client_id: bool) -> Option<Check> {
     let mut bad = Vec::new();
     if facts.user.is_empty()
         || facts.user.chars().any(|c| {
@@ -573,11 +573,12 @@ fn check_facts(facts: &Facts) -> Option<Check> {
             facts.user
         ));
     }
-    if facts.client_id.is_empty()
-        || !facts
-            .client_id
-            .chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    if (require_client_id || !facts.client_id.is_empty())
+        && (facts.client_id.is_empty()
+            || !facts
+                .client_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.')))
     {
         bad.push(format!(
             "client_id {:?} must contain only ASCII alphanumerics, '-', '_' or '.'",
@@ -593,6 +594,16 @@ fn check_facts(facts: &Facts) -> Option<Check> {
         if !path.is_absolute() {
             bad.push(format!(
                 "{label} ({}) must be an absolute path",
+                path.display()
+            ));
+            continue;
+        }
+        if path
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+        {
+            bad.push(format!(
+                "{label} ({}) must not contain '..' path components",
                 path.display()
             ));
             continue;
@@ -721,7 +732,8 @@ fn retire_tray_unit(facts: &Facts, opts: &Options) -> Vec<Action> {
     let link = usr_dir
         .join("graphical-session.target.wants")
         .join(units::TRAY_UNIT);
-    if !unit.exists() && std::fs::symlink_metadata(&link).is_err() {
+    // Probe both entries with `symlink_metadata` so an untrusted symlink is never followed.
+    if std::fs::symlink_metadata(&unit).is_err() && std::fs::symlink_metadata(&link).is_err() {
         return Vec::new();
     }
     vec![
@@ -816,7 +828,7 @@ pub fn install(
 ) -> Planned {
     let mut checks = Vec::new();
 
-    if let Some(bad_facts) = check_facts(facts) {
+    if let Some(bad_facts) = check_facts(facts, true) {
         checks.push(bad_facts);
     }
 
@@ -869,6 +881,14 @@ pub fn install(
     let mut actions = placement(&rendered, facts, opts);
     if tray != Tray::Sni {
         actions.extend(retire_tray_unit(facts, opts));
+    }
+    // Clean up legacy eager-start symlink from pre-D-Bus-activation installs on upgrade.
+    let legacy_dbus_link = units::user_unit_dir(&opts.prefix, &facts.home)
+        .join("default.target.wants/onedrive-hydration-dbus.service");
+    if std::fs::symlink_metadata(&legacy_dbus_link).is_ok() {
+        actions.push(Action::RemoveFile {
+            path: legacy_dbus_link,
+        });
     }
     for msg in collide(&mut actions, opts.force) {
         checks.push(Check {
@@ -963,6 +983,11 @@ pub fn uninstall(facts: &Facts, mounted: bool, and_unmount: bool, opts: &Options
     let mut checks = Vec::new();
     let mount = facts.mount.display();
 
+    if let Some(bad_facts) = check_facts(facts, false) {
+        checks.push(bad_facts);
+    }
+
+    // SAFETY: `geteuid` has no preconditions and takes no arguments.
     if opts.real() && unsafe { libc::geteuid() } != 0 {
         checks.push(Check {
             name: "root",
@@ -982,8 +1007,8 @@ pub fn uninstall(facts: &Facts, mounted: bool, and_unmount: bool, opts: &Options
                  helper while it stays mounted would leave every placeholder readable \
                  as zeros — the fail-open state — so this tool refuses. Re-run with \
                  --and-unmount to take the deployment down in the safe order (stop \
-                 hydrationd.path, then umount, which stops the helper with its mount), \
-                 or unmount yourself first"
+                 hydrationd.path, stop user units, then umount, verify unmounted, and \
+                 stop the helper), or unmount yourself first"
             )),
         });
     } else {
@@ -1008,6 +1033,28 @@ pub fn uninstall(facts: &Facts, mounted: bool, and_unmount: bool, opts: &Options
         };
     }
 
+    let sys_dir = units::system_unit_dir(&opts.prefix);
+    let usr_dir = units::user_unit_dir(&opts.prefix, &facts.home);
+
+    // The tray unit is named only when it is really there. Not every
+    // deployment has one: `--tray plasmoid` and `--tray none` install none.
+    // Probe with `symlink_metadata` so an untrusted symlink is never followed.
+    let mut user_units = vec![
+        "onedrive-hydration.service".to_string(),
+        "onedrive-hydration-dbus.service".to_string(),
+    ];
+    if std::fs::symlink_metadata(usr_dir.join(units::TRAY_UNIT)).is_ok() {
+        user_units.push(units::TRAY_UNIT.to_string());
+    }
+    let mut disable_user_argv = vec![
+        "systemctl".to_string(),
+        "--user".to_string(),
+        format!("--machine={}@.host", facts.user),
+        "disable".to_string(),
+        "--now".to_string(),
+    ];
+    disable_user_argv.extend(user_units);
+
     let mut actions = Vec::new();
     // Stop the trigger before anything else: the socket still exists, and a
     // path unit that stays armed would restart the helper the moment it is
@@ -1017,17 +1064,37 @@ pub fn uninstall(facts: &Facts, mounted: bool, and_unmount: bool, opts: &Options
         why: "disarm the trigger so nothing restarts the helper mid-removal".into(),
     });
     if mounted {
-        // Deliberately NOT `systemctl stop hydrationd.service`: stopping the
-        // helper first would leave a window — and possibly a permanent state,
-        // if anything below fails — with the mount up and unanswered. The
-        // umount's stop job reaches the helper through RequiresMountsFor=, so
-        // the mount and its helper go down together, in that order.
+        // Stop the user sync daemon BEFORE `umount` so it releases open
+        // descriptors and watches inside the mount (avoiding `EBUSY`).
+        // `hydrationd` remains active and protecting the mount during this
+        // step — any read while the user daemon is stopped fails closed with
+        // EIO, never zeros.
         actions.push(Action::Run {
-            argv: vec!["umount".into(), facts.mount.display().to_string()],
+            argv: disable_user_argv,
+            why: "stop and disable the user half so it releases the mount before umount".into(),
+        });
+        actions.push(Action::Run {
+            argv: vec![
+                "umount".into(),
+                "--".into(),
+                facts.mount.display().to_string(),
+            ],
             why: "take the mount down; RequiresMountsFor= stops the helper with it".into(),
         });
         actions.push(Action::VerifyUnmounted {
             mount: facts.mount.clone(),
+        });
+        // Only AFTER `VerifyUnmounted` proves the mount is gone, ensure the
+        // helper is stopped so removing its unit file never orphans a live
+        // root process (e.g. if the mount had been mounted outside systemd).
+        actions.push(Action::Run {
+            argv: vec![
+                "systemctl".into(),
+                "stop".into(),
+                "hydrationd.service".into(),
+            ],
+            why: "mount is verified down; ensure no orphaned helper remains before removing units"
+                .into(),
         });
     } else {
         actions.push(Action::Run {
@@ -1040,37 +1107,11 @@ pub fn uninstall(facts: &Facts, mounted: bool, and_unmount: bool, opts: &Options
                   is somehow still running"
                 .into(),
         });
+        actions.push(Action::Run {
+            argv: disable_user_argv,
+            why: "stop and disable the user half".into(),
+        });
     }
-    let sys_dir = units::system_unit_dir(&opts.prefix);
-    let usr_dir = units::user_unit_dir(&opts.prefix, &facts.home);
-
-    // The tray unit is named only when it is really there. Not every
-    // deployment has one: `--tray plasmoid` and `--tray none` install none.
-    // Measured — `systemctl --user disable --now <absent unit>` exits 1
-    // ("Unit ... does not exist"), and `Action::Run` treats a failed command
-    // as fatal — so naming it unconditionally would abort the uninstall
-    // *after* the unmount, leaving exactly the half-removed deployment the
-    // ordering above exists to avoid. The `RemoveFile`s below need no such
-    // gate; they tolerate absence by design.
-    let mut user_units = vec![
-        "onedrive-hydration.service".to_string(),
-        "onedrive-hydration-dbus.service".to_string(),
-    ];
-    if usr_dir.join(units::TRAY_UNIT).exists() {
-        user_units.push(units::TRAY_UNIT.to_string());
-    }
-    let mut argv = vec![
-        "systemctl".to_string(),
-        "--user".to_string(),
-        format!("--machine={}@.host", facts.user),
-        "disable".to_string(),
-        "--now".to_string(),
-    ];
-    argv.extend(user_units);
-    actions.push(Action::Run {
-        argv,
-        why: "stop and disable the user half".into(),
-    });
     for name in ["hydrationd.service", "hydrationd.path"] {
         actions.push(Action::RemoveFile {
             path: sys_dir.join(name),
@@ -1112,6 +1153,15 @@ pub fn uninstall(facts: &Facts, mounted: bool, and_unmount: bool, opts: &Options
     actions.push(Action::Run {
         argv: vec!["systemctl".into(), "daemon-reload".into()],
         why: "forget the removed system units".into(),
+    });
+    actions.push(Action::Run {
+        argv: vec![
+            "systemctl".into(),
+            "--user".into(),
+            format!("--machine={}@.host", facts.user),
+            "daemon-reload".into(),
+        ],
+        why: "forget the removed user units".into(),
     });
     actions.push(Action::Manual {
         text: format!(
@@ -1242,14 +1292,47 @@ fn execute_inner(actions: &[Action], mode: ExecMode, log: &mut Vec<String>) -> i
             }
             Action::Run { argv, why } => {
                 if mode.run_commands {
-                    let status = std::process::Command::new(&argv[0])
-                        .args(&argv[1..])
-                        .status()?;
-                    if !status.success() {
-                        return Err(io::Error::other(format!(
-                            "{} failed ({status}); stopping here — {why}",
-                            argv.join(" ")
-                        )));
+                    let Some((prog, rest)) = argv.split_first() else {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidInput,
+                            format!("empty command argv ({why})"),
+                        ));
+                    };
+                    let bin = resolve_system_binary(prog);
+                    let is_user_systemctl =
+                        prog == "systemctl" && rest.iter().any(|a| a == "--user");
+                    if is_user_systemctl {
+                        let out = std::process::Command::new(bin).args(rest).output()?;
+                        if !out.status.success() {
+                            let stderr = String::from_utf8_lossy(&out.stderr);
+                            let ignorable = stderr.contains("Failed to connect to bus")
+                                || stderr.contains("Transport endpoint is not connected")
+                                || stderr.contains("No medium found")
+                                || stderr.contains("does not exist")
+                                || stderr.contains("not loaded");
+                            if ignorable {
+                                log.push(format!(
+                                    "note: {} skipped ({}) — {why}",
+                                    argv.join(" "),
+                                    stderr.trim()
+                                ));
+                                continue;
+                            }
+                            return Err(io::Error::other(format!(
+                                "{} failed ({}): {}; stopping here — {why}",
+                                argv.join(" "),
+                                out.status,
+                                stderr.trim()
+                            )));
+                        }
+                    } else {
+                        let status = std::process::Command::new(bin).args(rest).status()?;
+                        if !status.success() {
+                            return Err(io::Error::other(format!(
+                                "{} failed ({status}); stopping here — {why}",
+                                argv.join(" ")
+                            )));
+                        }
                     }
                     log.push(format!("ran {} ({why})", argv.join(" ")));
                 } else {
@@ -1282,6 +1365,22 @@ fn execute_inner(actions: &[Action], mode: ExecMode, log: &mut Vec<String>) -> i
         }
     }
     Ok(())
+}
+
+fn resolve_system_binary(prog: &str) -> &str {
+    match prog {
+        "systemctl" if Path::new("/usr/bin/systemctl").is_file() => "/usr/bin/systemctl",
+        "umount" if Path::new("/usr/bin/umount").is_file() => "/usr/bin/umount",
+        other => other,
+    }
+}
+
+fn next_temp_suffix() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    // Ordering::Relaxed: counter only provides per-process filename uniqueness, no memory publication.
+    let n = SEQ.fetch_add(1, Ordering::Relaxed);
+    format!(".tmp-install.{}.{n}", std::process::id())
 }
 
 fn cstring_os(s: &std::ffi::OsStr) -> io::Result<std::ffi::CString> {
@@ -1320,11 +1419,10 @@ fn open_dir_secure(
     } else {
         std::env::current_dir()?.join(dir)
     };
-    let root_c = std::ffi::CString::new("/").expect("static C literal");
-    // SAFETY: `root_c` is a valid NUL-terminated string `"/"`.
+    // SAFETY: `c"/"` is a valid static NUL-terminated path string.
     let root_raw = unsafe {
         libc::open(
-            root_c.as_ptr(),
+            c"/".as_ptr(),
             libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC,
         )
     };
@@ -1393,13 +1491,22 @@ fn open_dir_secure(
                 // SAFETY: `created_raw >= 0` is owned exclusively here.
                 let created_fd = unsafe { OwnedFd::from_raw_fd(created_raw) };
                 if mk == 0 {
-                    fchown_fd(created_fd.as_raw_fd(), owner, we_are_root)?;
+                    // Explicit mode defeats restrictive root `umask 0077`.
+                    // SAFETY: `created_fd` is an open directory descriptor.
+                    if unsafe { libc::fchmod(created_fd.as_raw_fd(), 0o755) } != 0 {
+                        return Err(io::Error::last_os_error());
+                    }
+                    // Never chown ancestor directories above `.config`/`.local` (e.g. `/home`).
+                    if in_sensitive {
+                        fchown_fd(created_fd.as_raw_fd(), owner, we_are_root)?;
+                    }
                 }
                 cur = created_fd;
             }
             Some(libc::ELOOP) | Some(libc::ENOTDIR) => {
-                // Allow a root-owned top-level administrative symlink (e.g. `/home -> /mnt/home`),
+                // Allow a root-owned top-level administrative symlink (e.g. `/home -> /var/home`),
                 // never a user-owned symlink or any symlink inside `.config`, `.local`, or `etc`.
+                // SAFETY: `libc::stat` is a plain-old-data C struct.
                 let mut st: libc::stat = unsafe { std::mem::zeroed() };
                 // SAFETY: `cur` is open, `seg_c` is valid, and `st` is writable `libc::stat`.
                 let st_rc = unsafe {
@@ -1455,6 +1562,8 @@ fn fchown_fd(fd: libc::c_int, owner: Option<(u32, u32)>, we_are_root: bool) -> i
     Ok(())
 }
 
+const MAX_UNIT_BYTES: usize = 256 * 1024;
+
 fn read_regular_nofollow(path: &Path, we_are_root: bool) -> io::Result<Option<String>> {
     use std::io::Read as _;
     use std::os::fd::{AsRawFd, FromRawFd};
@@ -1463,60 +1572,66 @@ fn read_regular_nofollow(path: &Path, we_are_root: bool) -> io::Result<Option<St
     let Some(dir_fd) = open_dir_secure(parent, false, None, we_are_root)? else {
         return Ok(None);
     };
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    // SAFETY: `dir_fd` is open, `leaf` is valid C string, `st` is valid output storage.
-    let st_rc = unsafe {
-        libc::fstatat(
-            dir_fd.as_raw_fd(),
-            leaf.as_ptr(),
-            &mut st,
-            libc::AT_SYMLINK_NOFOLLOW,
-        )
-    };
-    if st_rc < 0 {
-        let e = io::Error::last_os_error();
-        if e.raw_os_error() == Some(libc::ENOENT) {
-            return Ok(None);
-        }
-        return Err(e);
-    }
-    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            "existing entry is a symlink or non-regular file",
-        ));
-    }
-    // SAFETY: `dir_fd` is open and `O_NOFOLLOW` prevents racing replacement with a symlink.
+    // Open directly with `O_NOFOLLOW | O_NONBLOCK` (no `fstatat` TOCTOU, and a
+    // user-planted FIFO cannot block the root installer).
+    // SAFETY: `dir_fd` is open and `leaf` is a valid C string.
     let raw = unsafe {
         libc::openat(
             dir_fd.as_raw_fd(),
             leaf.as_ptr(),
-            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            libc::O_RDONLY | libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC,
         )
     };
     if raw < 0 {
+        let e = io::Error::last_os_error();
+        return match e.raw_os_error() {
+            Some(libc::ENOENT) => Ok(None),
+            Some(libc::ELOOP) => Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "existing entry is a symlink",
+            )),
+            _ => Err(e),
+        };
+    }
+    // SAFETY: `raw >= 0` is a freshly opened descriptor owned exclusively here.
+    let file = unsafe { std::fs::File::from_raw_fd(raw) };
+    // SAFETY: `libc::stat` is plain-old-data; `fstat` inspects the open fd directly.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(file.as_raw_fd(), &mut st) } != 0 {
         return Err(io::Error::last_os_error());
     }
-    // SAFETY: `raw >= 0` is a freshly opened regular-file descriptor.
-    let mut file = unsafe { std::fs::File::from_raw_fd(raw) };
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "existing entry is a non-regular file",
+        ));
+    }
+    if st.st_size < 0 || (st.st_size as u64) > (MAX_UNIT_BYTES as u64) {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("existing file exceeds {MAX_UNIT_BYTES} bytes"),
+        ));
+    }
     let mut text = String::new();
-    file.read_to_string(&mut text)?;
+    file.take((MAX_UNIT_BYTES as u64) + 1)
+        .read_to_string(&mut text)?;
+    if text.len() > MAX_UNIT_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("existing file exceeds {MAX_UNIT_BYTES} bytes"),
+        ));
+    }
     Ok(Some(text))
 }
 
-fn read_link_secure(path: &Path, we_are_root: bool) -> io::Result<Option<PathBuf>> {
-    use std::os::fd::AsRawFd;
+fn read_link_in_dir(dir_fd: libc::c_int, leaf: &std::ffi::CStr) -> io::Result<Option<PathBuf>> {
     use std::os::unix::ffi::OsStringExt;
 
-    let (parent, leaf) = leaf_name(path)?;
-    let Some(dir_fd) = open_dir_secure(parent, false, None, we_are_root)? else {
-        return Ok(None);
-    };
     let mut buf = vec![0u8; 4096];
     // SAFETY: `dir_fd` is open, `leaf` is valid C string, `buf` has `buf.len()` writable bytes.
     let n = unsafe {
         libc::readlinkat(
-            dir_fd.as_raw_fd(),
+            dir_fd,
             leaf.as_ptr(),
             buf.as_mut_ptr() as *mut libc::c_char,
             buf.len(),
@@ -1529,8 +1644,24 @@ fn read_link_secure(path: &Path, we_are_root: bool) -> io::Result<Option<PathBuf
         }
         return Err(e);
     }
+    if (n as usize) >= buf.len() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "symlink target exceeds 4096 bytes",
+        ));
+    }
     buf.truncate(n as usize);
     Ok(Some(PathBuf::from(std::ffi::OsString::from_vec(buf))))
+}
+
+fn read_link_secure(path: &Path, we_are_root: bool) -> io::Result<Option<PathBuf>> {
+    use std::os::fd::AsRawFd;
+
+    let (parent, leaf) = leaf_name(path)?;
+    let Some(dir_fd) = open_dir_secure(parent, false, None, we_are_root)? else {
+        return Ok(None);
+    };
+    read_link_in_dir(dir_fd.as_raw_fd(), &leaf)
 }
 
 fn write_file_secure(
@@ -1544,16 +1675,11 @@ fn write_file_secure(
 
     let (parent, leaf) = leaf_name(path)?;
     let dir_fd = open_dir_secure(parent, true, owner, we_are_root)?
-        .expect("create=true always yields a directory fd");
+        .ok_or_else(|| io::Error::other("failed to open or create parent directory"))?;
 
     let mut tmp_os = path.file_name().unwrap_or_default().to_os_string();
-    tmp_os.push(".tmp-install");
+    tmp_os.push(next_temp_suffix());
     let tmp_c = cstring_os(&tmp_os)?;
-
-    // Remove any stale `.tmp-install` entry (including a user-planted symlink)
-    // without following it before opening `O_CREAT | O_EXCL | O_NOFOLLOW`.
-    // SAFETY: `dir_fd` is open and `tmp_c` is NUL-terminated; flags=0 unlinks non-directories.
-    let _ = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), tmp_c.as_ptr(), 0) };
 
     // SAFETY: `dir_fd` is open; `O_CREAT | O_EXCL | O_NOFOLLOW` guarantees a brand-new inode.
     let raw = unsafe {
@@ -1570,6 +1696,11 @@ fn write_file_secure(
     // SAFETY: `raw >= 0` is owned exclusively here.
     let mut file = unsafe { std::fs::File::from_raw_fd(raw) };
     let write_res = (|| -> io::Result<()> {
+        // Explicit mode defeats restrictive root `umask 0077`.
+        // SAFETY: `file` holds an open regular file descriptor.
+        if unsafe { libc::fchmod(file.as_raw_fd(), 0o644) } != 0 {
+            return Err(io::Error::last_os_error());
+        }
         file.write_all(bytes)?;
         file.sync_all()?;
         fchown_fd(file.as_raw_fd(), owner, we_are_root)?;
@@ -1596,6 +1727,8 @@ fn write_file_secure(
         let _ = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), tmp_c.as_ptr(), 0) };
         return Err(e);
     }
+    // SAFETY: Best-effort directory fsync for rename durability.
+    let _ = unsafe { libc::fsync(dir_fd.as_raw_fd()) };
     Ok(())
 }
 
@@ -1610,41 +1743,73 @@ fn write_symlink_secure(
     let (parent, leaf) = leaf_name(path)?;
     let target_c = cstring_os(target.as_os_str())?;
     let dir_fd = open_dir_secure(parent, true, owner, we_are_root)?
-        .expect("create=true always yields a directory fd");
+        .ok_or_else(|| io::Error::other("failed to open or create parent directory"))?;
 
-    if read_link_secure(path, we_are_root)?.as_deref() != Some(target) {
-        // SAFETY: `dir_fd` is open and `leaf` is valid; removes stale symlink/file without following it.
-        let ul = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), leaf.as_ptr(), 0) };
-        if ul != 0 {
-            let e = io::Error::last_os_error();
-            if e.raw_os_error() != Some(libc::ENOENT) {
-                return Err(e);
+    if read_link_in_dir(dir_fd.as_raw_fd(), &leaf)?.as_deref() == Some(target) {
+        if let Some((uid, gid)) = owner {
+            if we_are_root {
+                // SAFETY: `AT_SYMLINK_NOFOLLOW` chowns the symlink itself, never its target.
+                let rc = unsafe {
+                    libc::fchownat(
+                        dir_fd.as_raw_fd(),
+                        leaf.as_ptr(),
+                        uid,
+                        gid,
+                        libc::AT_SYMLINK_NOFOLLOW,
+                    )
+                };
+                if rc != 0 {
+                    return Err(io::Error::last_os_error());
+                }
             }
         }
-        // SAFETY: `target_c` and `leaf` are valid C strings; creates symlink inside `dir_fd`.
-        let sl = unsafe { libc::symlinkat(target_c.as_ptr(), dir_fd.as_raw_fd(), leaf.as_ptr()) };
-        if sl != 0 {
-            return Err(io::Error::last_os_error());
-        }
+        return Ok(());
     }
 
+    let mut tmp_os = path.file_name().unwrap_or_default().to_os_string();
+    tmp_os.push(next_temp_suffix());
+    let tmp_c = cstring_os(&tmp_os)?;
+
+    // SAFETY: `target_c` and `tmp_c` are valid C strings; creates fresh temp symlink inside `dir_fd`.
+    let sl = unsafe { libc::symlinkat(target_c.as_ptr(), dir_fd.as_raw_fd(), tmp_c.as_ptr()) };
+    if sl != 0 {
+        return Err(io::Error::last_os_error());
+    }
     if let Some((uid, gid)) = owner {
         if we_are_root {
-            // SAFETY: `AT_SYMLINK_NOFOLLOW` chowns the symlink itself, never its target.
+            // SAFETY: `AT_SYMLINK_NOFOLLOW` chowns the temporary symlink before exposing it.
             let rc = unsafe {
                 libc::fchownat(
                     dir_fd.as_raw_fd(),
-                    leaf.as_ptr(),
+                    tmp_c.as_ptr(),
                     uid,
                     gid,
                     libc::AT_SYMLINK_NOFOLLOW,
                 )
             };
             if rc != 0 {
-                return Err(io::Error::last_os_error());
+                let e = io::Error::last_os_error();
+                let _ = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), tmp_c.as_ptr(), 0) };
+                return Err(e);
             }
         }
     }
+    // SAFETY: `renameat` atomically replaces `leaf` with `tmp_c` without following symlinks.
+    let ren = unsafe {
+        libc::renameat(
+            dir_fd.as_raw_fd(),
+            tmp_c.as_ptr(),
+            dir_fd.as_raw_fd(),
+            leaf.as_ptr(),
+        )
+    };
+    if ren != 0 {
+        let e = io::Error::last_os_error();
+        let _ = unsafe { libc::unlinkat(dir_fd.as_raw_fd(), tmp_c.as_ptr(), 0) };
+        return Err(e);
+    }
+    // SAFETY: Best-effort directory fsync for rename durability.
+    let _ = unsafe { libc::fsync(dir_fd.as_raw_fd()) };
     Ok(())
 }
 
@@ -1654,13 +1819,13 @@ fn append_fstab_secure(path: &Path, line: &str, we_are_root: bool) -> io::Result
 
     let (parent, leaf) = leaf_name(path)?;
     let dir_fd = open_dir_secure(parent, true, None, we_are_root)?
-        .expect("create=true always yields a directory fd");
+        .ok_or_else(|| io::Error::other("failed to open or create parent directory"))?;
     // SAFETY: `O_NOFOLLOW` prevents appending to an arbitrary file via a symlinked fstab.
     let raw = unsafe {
         libc::openat(
             dir_fd.as_raw_fd(),
             leaf.as_ptr(),
-            libc::O_WRONLY | libc::O_CREAT | libc::O_APPEND | libc::O_NOFOLLOW | libc::O_CLOEXEC,
+            libc::O_RDWR | libc::O_CREAT | libc::O_APPEND | libc::O_NOFOLLOW | libc::O_CLOEXEC,
             0o644,
         )
     };
@@ -1669,9 +1834,37 @@ fn append_fstab_secure(path: &Path, line: &str, we_are_root: bool) -> io::Result
     }
     // SAFETY: `raw >= 0` is a freshly opened descriptor.
     let mut f = unsafe { std::fs::File::from_raw_fd(raw) };
+    // SAFETY: `libc::stat` is plain-old-data.
+    let mut st: libc::stat = unsafe { std::mem::zeroed() };
+    if unsafe { libc::fstat(f.as_raw_fd(), &mut st) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "fstab is not a regular file",
+        ));
+    }
+    let mut needs_leading_newline = false;
+    if st.st_size > 0 {
+        let mut last = [0u8; 1];
+        // SAFETY: `f` is open with `O_RDWR`; `pread` does not affect the append write offset.
+        let n = unsafe {
+            libc::pread(
+                f.as_raw_fd(),
+                last.as_mut_ptr() as *mut libc::c_void,
+                1,
+                st.st_size - 1,
+            )
+        };
+        if n == 1 && last[0] != b'\n' {
+            needs_leading_newline = true;
+        }
+    }
+    let prefix = if needs_leading_newline { "\n" } else { "" };
     writeln!(
         f,
-        "# OneDrive hydration sync root. noauto on purpose: the mount \
+        "{prefix}# OneDrive hydration sync root. noauto on purpose: the mount \
          must not exist\n# before the helper that marks it (see \
          hydrationd.service).\n{line}"
     )?;

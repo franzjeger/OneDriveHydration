@@ -59,6 +59,11 @@ ProtectSystem=strict
 # the same fact, not two spellings that agree only when the variable is unset.
 StateDirectory=onedrive-hydration
 ReadWritePaths=@MOUNT_USER@
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+MemoryDenyWriteExecute=yes
+RestrictNamespaces=yes
+SystemCallArchitectures=native
+UMask=0077
 RestrictRealtime=yes
 LockPersonality=yes
 

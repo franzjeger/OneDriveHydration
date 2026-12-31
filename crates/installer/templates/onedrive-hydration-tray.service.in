@@ -37,6 +37,8 @@ Restart=on-failure
 RestartSec=5
 
 NoNewPrivileges=yes
+SystemCallArchitectures=native
+UMask=0077
 RestrictRealtime=yes
 LockPersonality=yes
 
