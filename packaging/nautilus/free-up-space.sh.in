@@ -9,7 +9,7 @@
 # One script serves files and folders both: Nautilus scripts cannot be
 # filtered by type at all (less even than KIO's mimetype filter), so the
 # selection arrives as it is and the branching lives here.
-set -u
+set -fu
 
 MOUNT='@MOUNT@'
 CTL='@CTL@'
@@ -70,8 +70,8 @@ problems=''
 # into the running totals. `via_check` is the absolute path a *direct* pin
 # may be released for — the file branch passes it, the folder branch passes
 # nothing because it released the folder's own pin already.
-evict_one() { # $1=rel  $2=abs  $3=via_check ('' to skip)
-    reply=$("$CTL" evict "$1" 2>&1) || true
+evict_one() { # $1=rel  $2=abs  $3=via_check ('' to skip)  $4=bulk_mode (0/1)
+    reply=$("$CTL" evict -- "$1" 2>&1) || true
 
     # Free Up Space is the inverse of Keep on Device, so a file the user kept
     # and now asks to free is un-kept: a DIRECTLY pinned file is unpinned and
@@ -90,8 +90,8 @@ evict_one() { # $1=rel  $2=abs  $3=via_check ('' to skip)
             *'Pinned { via:'*)
                 via=$(printf '%s' "$reply" | sed -n 's/.*via: "\(.*\)".*/\1/p')
                 if [ "$via" = "$3" ]; then
-                    "$CTL" unpin "$1" >/dev/null 2>&1 || true
-                    reply=$("$CTL" evict "$1" 2>&1) || true
+                    "$CTL" unpin -- "$1" >/dev/null 2>&1 || true
+                    reply=$("$CTL" evict -- "$1" 2>&1) || true
                 fi
                 ;;
         esac
@@ -102,10 +102,28 @@ evict_one() { # $1=rel  $2=abs  $3=via_check ('' to skip)
             n=${reply#reclaimed }
             n=${n% bytes}
             case "$n" in
-                '' | *[!0-9]*) n=0 ;;
+                '' | *[!0-9]*)
+                    problems="${problems}${2}
+    Invalid response: ${reply}
+"
+                    return
+                    ;;
             esac
-            freed=$((freed + n))
-            ok=$((ok + 1))
+            if [ "${4:-0}" -eq 1 ] && [ "$n" -eq 0 ]; then
+                skipped=$((skipped + 1))
+            else
+                freed=$((freed + n))
+                ok=$((ok + 1))
+            fi
+            ;;
+        "kept: AlreadyDehydrated")
+            if [ "${4:-0}" -eq 1 ]; then
+                skipped=$((skipped + 1))
+            else
+                problems="${problems}${2}
+    ${reply}
+"
+            fi
             ;;
         *)
             # Every other answer is quoted verbatim, refusal and failure
@@ -150,7 +168,7 @@ for f in "$@"; do
     esac
 
     if [ ! -d "$abs" ]; then
-        evict_one "$rel" "$abs" "$abs"
+        evict_one "$rel" "$abs" "$abs" 0
         continue
     fi
 
@@ -158,31 +176,39 @@ for f in "$@"; do
     # file under a pinned ancestor. Release the folder's own pin first —
     # unpinning a folder that was never pinned is a harmless refusal — then
     # the per-file evicts below succeed.
-    "$CTL" unpin "$rel" >/dev/null 2>&1 || true
+    unpin_reply=$("$CTL" unpin -- "$rel" 2>&1) || true
+    case "$unpin_reply" in
+        unpinned) ;;
+        *)
+            problems="${problems}${abs}
+    Could not release the folder's Keep on Device setting: ${unpin_reply}
+"
+            continue
+            ;;
+    esac
 
-    # Enumerate with find, skipping the framework's own names. A per-file
-    # refusal inside a folder sweep is expected in bulk (every placeholder
-    # answers kept), so those are counted rather than listed — a hundred
-    # verbatim "already cloud-only" lines is a dialog nobody reads. Fed by a
-    # here-doc rather than a pipe, so the running totals are not lost to a
-    # subshell.
+    # Enumerate with find, pruning internal framework directories. Only
+    # AlreadyDehydrated / 0-byte items are counted as skipped; genuine daemon
+    # errors or kept reasons are preserved in problems.
+    listing=$(find "$abs" \( -name '.hydration-*' -o -name '.onedrive-*' \) -prune -o -type f -print 2>&1)
+    if [ "$?" -ne 0 ]; then
+        problems="${problems}${abs}
+    Could not list all files: ${listing}
+"
+        continue
+    fi
     while IFS= read -r child; do
         [ -n "$child" ] || continue
-        before_problems=$problems
-        evict_one "${child#"$MOUNT"/}" "$child" ''
-        if [ "$problems" != "$before_problems" ]; then
-            problems=$before_problems
-            skipped=$((skipped + 1))
-        fi
+        evict_one "${child#"$MOUNT"/}" "$child" '' 1
     done <<EOF
-$(find "$abs" -type f ! -name '.hydration-*' ! -name '.onedrive-*' 2>/dev/null)
+$listing
 EOF
 done
 
 if [ -z "$problems" ]; then
     msg="Freed $(human "$freed") from $ok $(files_word "$ok")."
     if [ "$skipped" -gt 0 ]; then
-        msg="$msg $skipped $(files_word "$skipped") already cloud-only or kept."
+        msg="$msg $skipped $(files_word "$skipped") already cloud-only."
     fi
     say ok "$msg"
 else
@@ -195,4 +221,5 @@ else
     say problem "${done_part}These were not freed:
 
 ${problems}"
+    exit 1
 fi

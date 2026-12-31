@@ -10,12 +10,24 @@ ColumnLayout {
     id: selection
     required property var host
     property var draft: []
+    property string lastSyncedJson: "[]"
     property string validation: ""
     spacing: Kirigami.Units.smallSpacing
-    Component.onCompleted: draft = host.excludedFolders.slice()
+    Component.onCompleted: {
+        lastSyncedJson = JSON.stringify(host.excludedFolders || []);
+        draft = (host.excludedFolders || []).slice();
+    }
     Connections {
         target: selection.host
-        function onExcludedFoldersChanged() { selection.draft = selection.host.excludedFolders.slice(); }
+        // DesktopChanged fires every ~2s with a fresh array reference even when
+        // selection did not change; only overwrite draft when content changed.
+        function onExcludedFoldersChanged() {
+            const incoming = JSON.stringify(selection.host.excludedFolders || []);
+            if (incoming !== selection.lastSyncedJson) {
+                selection.lastSyncedJson = incoming;
+                selection.draft = (selection.host.excludedFolders || []).slice();
+            }
+        }
     }
     PC.Label { text: "Folders synced on this device"; font.bold: true }
     PC.Label {
@@ -70,11 +82,22 @@ ColumnLayout {
         currentFolder: selection.host.mountUrl
         onAccepted: {
             const url = selectedFolder.toString();
-            const path = decodeURIComponent(url.replace(/^file:\/\//, ""));
-            if (!url.startsWith("file://") || !path.startsWith(selection.host.mountPath + "/")) {
+            if (!url.startsWith("file://")) {
+                selection.validation = "Choose a local folder inside OneDrive."; return;
+            }
+            let path = "";
+            try {
+                path = decodeURIComponent(url.slice("file://".length)).replace(/\/+$/, "");
+            } catch (_) {
+                selection.validation = "Could not decode the selected folder path."; return;
+            }
+            if (!path.startsWith(selection.host.mountPath + "/")) {
                 selection.validation = "Choose a folder inside OneDrive."; return;
             }
             const relative = path.slice(selection.host.mountPath.length + 1);
+            if (!relative) {
+                selection.validation = "Choose a subfolder inside OneDrive."; return;
+            }
             if (!selection.draft.includes(relative)) selection.draft = selection.draft.concat([relative]).sort();
             selection.validation = "";
         }

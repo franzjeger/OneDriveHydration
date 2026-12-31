@@ -49,10 +49,22 @@ PlasmoidItem {
         }
         availabilityJob = next;
     }
+    function decodeFileUrl(url) {
+        const str = url ? url.toString() : "";
+        if (!str.startsWith("file://")) return "";
+        try {
+            return decodeURIComponent(str.slice("file://".length)).replace(/\/+$/, "");
+        } catch (_) {
+            return "";
+        }
+    }
     function cancelJob() { control("CancelAvailabilityJob", []); }
+    function dismissJob() {
+        if (!availabilityJob.running) availabilityJob = ({});
+    }
     function keepFolder(url) {
-        const path = decodeURIComponent(url.toString().replace(/^file:\/\//, ""));
-        if (!path.startsWith(mountPath + "/")) { controlResult = "Choose a folder inside OneDrive."; return; }
+        const path = decodeFileUrl(url);
+        if (!path || !path.startsWith(mountPath + "/")) { controlResult = "Choose a folder inside OneDrive."; return; }
         control("StartAvailabilityJob", ["keep", [path]]);
     }
     property int desktopGeneration: 0
@@ -77,8 +89,14 @@ PlasmoidItem {
             }, reply => { controlBusy = false; controlResult = reply.error.message; });
     }
     function resolveConflict(token, choice) { control("ResolveConflict", [token, choice]); }
+    function dismissConflict() { conflictReview = ({}); }
     function openRecovery(path) {
-        if (path && path.startsWith("/") && !path.startsWith(mountPath + "/")) Qt.openUrlExternally(Status.fileUrl(path));
+        if (!path || typeof path !== "string") return;
+        const clean = path.replace(/\/+$/, "");
+        if (!clean.startsWith("/")) return;
+        if (clean.split("/").indexOf("..") >= 0) return;
+        if (clean === mountPath || clean.startsWith(mountPath + "/")) return;
+        Qt.openUrlExternally(Status.fileUrl(clean));
     }
     function openCloudVersion(url) { if (url && url.startsWith("https://")) Qt.openUrlExternally(url); }
     property DBus.uint64 pauseArgument: 0
@@ -98,6 +116,7 @@ PlasmoidItem {
         DBus.SessionBus.asyncCall({service: busName, path: objectPath, iface: busName,
             member: member, arguments: member === "Pause" ? [pauseArgument] : args}, () => {
                 controlBusy = false;
+                if (member === "ResolveConflict") conflictReview = ({});
                 readAll();
             }, error => {
                 controlBusy = false;
@@ -147,6 +166,7 @@ PlasmoidItem {
     property bool enrollmentPrepared: false
     property bool enrollmentQueryPending: false
     property string enrollmentResult: ""
+    property string enrollmentManualUrl: ""
     property bool enrollmentFailed: false
 
     Timer {
@@ -182,8 +202,9 @@ PlasmoidItem {
     readonly property string mountPath: {
         let configured = root.desktopAvailable && root.desktop.mount ? root.desktop.mount : Plasmoid.configuration.mountPath;
         if (!configured || configured === "") {
-            const home = StandardPaths.writableLocation(StandardPaths.HomeLocation).toString();
-            configured = home.replace(/^file:\/\//, "") + "/OneDrive";
+            const rawHome = StandardPaths.writableLocation(StandardPaths.HomeLocation).toString();
+            const home = rawHome.startsWith("file://") ? root.decodeFileUrl(rawHome) : rawHome.replace(/\/+$/, "");
+            configured = home + "/OneDrive";
         }
         return configured.replace(/\/+$/, "");
     }
@@ -217,7 +238,8 @@ PlasmoidItem {
     // Only observed starts and confirmed user actions are recorded. An upload
     // disappearing from the active list is not proof that it succeeded.
     readonly property var recentActivity: {
-        const history = (desktop.history || []).map(function(e) {
+        const rawHistory = (desktopAvailable && Array.isArray(desktop.history)) ? desktop.history : [];
+        const history = rawHistory.map(function(e) {
             return {title: e.path ? e.path.split("/").pop() : "OneDrive", detail: e.detail,
                 icon: e.status === "error" ? "dialog-error" : "emblem-success", path: e.path || "", time: new Date(e.time * 1000)};
         });
@@ -383,6 +405,7 @@ PlasmoidItem {
         enrollmentFeedback.stop();
         root.enrollmentBusy = true;
         root.enrollmentFailed = false;
+        root.enrollmentManualUrl = "";
         root.enrollmentResult = "Preparing secure browser sign-in…";
         DBus.SessionBus.asyncCall({
             service: root.busName,
@@ -391,11 +414,20 @@ PlasmoidItem {
             member: "BeginEnrollment",
             arguments: []
         }, reply => {
+            const url = (reply && typeof reply.value === "string") ? reply.value : "";
+            if (!url.startsWith("https://")) {
+                root.enrollmentBusy = false;
+                root.enrollmentPrepared = false;
+                root.enrollmentFailed = true;
+                root.enrollmentResult = "Sign-in returned an invalid authorization URL.";
+                return;
+            }
             root.enrollmentPrepared = true;
             root.enrollmentResult = "Finish signing in in your browser.";
-            if (!Qt.openUrlExternally(reply.value)) {
+            if (!Qt.openUrlExternally(url)) {
                 root.enrollmentFailed = true;
-                root.enrollmentResult = "The browser could not be opened. Open this URL manually: " + reply.value;
+                root.enrollmentManualUrl = url;
+                root.enrollmentResult = "The browser could not be opened automatically. Copy and open this URL manually:";
             }
         }, reply => {
             root.enrollmentBusy = false;
@@ -418,18 +450,28 @@ PlasmoidItem {
             const status = reply.value;
             if (status === "complete") {
                 root.enrollmentBusy = false;
+                root.enrollmentPrepared = false;
                 root.enrollmentFailed = false;
+                root.enrollmentManualUrl = "";
                 root.enrollmentResult = "Sign-in completed.";
                 root.addActivity("Signed in to OneDrive", "Sign-in completed", "system-log-in", "");
                 enrollmentFeedback.restart();
+            } else if (status === "idle") {
+                root.enrollmentBusy = false;
+                root.enrollmentPrepared = false;
+                root.enrollmentFailed = true;
+                root.enrollmentManualUrl = "";
+                root.enrollmentResult = "Sign-in was interrupted. Please try again.";
             } else if (typeof status === "string" && status.startsWith("error:")) {
                 root.enrollmentBusy = false;
+                root.enrollmentPrepared = false;
                 root.enrollmentFailed = true;
                 root.enrollmentResult = status.slice("error:".length);
             }
         }, reply => {
             root.enrollmentQueryPending = false;
             root.enrollmentBusy = false;
+            root.enrollmentPrepared = false;
             root.enrollmentFailed = true;
             root.enrollmentResult = reply.error.message;
         });
@@ -442,13 +484,12 @@ PlasmoidItem {
     // comes back as the named Kept error with the daemon's reason, and that
     // reason is shown verbatim rather than summarised here.
     function evictFile(selected) {
-        const url = selected.toString();
-        if (!url.startsWith("file://")) {
+        const path = root.decodeFileUrl(selected);
+        if (!path) {
             root.evictFailed = true;
             root.evictResult = "Only local files can be returned to cloud-only.";
             return;
         }
-        const path = decodeURIComponent(url.slice("file://".length));
         if (!path.startsWith(root.mountPath + "/")) {
             root.evictFailed = true;
             root.evictResult = "\"" + path + "\" is not inside the OneDrive folder, so there is nothing to return to cloud-only.";
@@ -497,6 +538,15 @@ PlasmoidItem {
                 root.downloadGeneration += 1;
                 root.indexGeneration += 1;
                 root.uploadGeneration += 1;
+                root.desktopGeneration += 1;
+                root.jobGeneration += 1;
+                root.desktop = ({});
+                root.availabilityJob = ({});
+                root.conflictReview = ({});
+                root.controlBusy = false;
+                root.enrollmentBusy = false;
+                root.enrollmentPrepared = false;
+                root.enrollmentQueryPending = false;
                 root.downloading = 0;
                 root.indexing = false;
                 root.activeUploads = [];

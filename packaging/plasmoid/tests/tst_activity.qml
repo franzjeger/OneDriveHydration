@@ -28,6 +28,7 @@ TestCase {
         property bool canResolve: false
         function reviewConflict(path) {}
         function resolveConflict(token, choice) {}
+        function dismissConflict() { conflictReview = ({}); }
         function openRecovery(path) {}
         function openCloudVersion(url) {}
         property var excludedFolders: []
@@ -37,6 +38,7 @@ TestCase {
         property var account: ({})
         property var availabilityJob: ({})
         function cancelJob() {}
+        function dismissJob() { availabilityJob = ({}); }
         function setPause(seconds) { paused = seconds > 0; }
         function retryPending() {}
         function formatBytes(value) { return Status.bytes(value); }
@@ -50,6 +52,7 @@ TestCase {
         property string credentialState: "healthy"
         property bool enrollmentBusy: false
         property string enrollmentResult: ""
+        property string enrollmentManualUrl: ""
         property bool enrollmentFailed: false
         property int enrollmentCalls: 0
         property int wizardCalls: 0
@@ -96,6 +99,7 @@ TestCase {
         model.activeUploads = [];
         model.credentialState = "healthy";
         model.enrollmentResult = "";
+        model.enrollmentManualUrl = "";
         model.enrollmentCalls = 0;
         model.wizardCalls = 0;
         model.evictResult = "";

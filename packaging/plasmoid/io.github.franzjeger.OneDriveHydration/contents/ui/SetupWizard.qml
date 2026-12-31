@@ -22,12 +22,15 @@ Kirigami.ApplicationWindow {
     property var cloudFolders: []
     property var excludedSet: ({})
     property bool loading: false
+    property bool cloudFoldersLoaded: false
+    property bool userEditedSelection: false
     property bool saving: false
     property bool enrollmentBusy: false
     property bool enrollmentPrepared: false
     property bool enrollmentQueryPending: false
     property bool folderSelectionPushed: false
     property string statusMessage: ""
+    property string manualAuthUrl: ""
     property string errorMessage: ""
 
     // Seams overridable in qmltestrunner tests so every branch runs deterministically
@@ -65,6 +68,7 @@ Kirigami.ApplicationWindow {
     function toggleExcluded(folderName, checked) {
         const clean = String(folderName || "").replace(/^\/+/, "");
         if (!clean) return;
+        root.userEditedSelection = true;
         const next = Object.assign({}, root.excludedSet);
         if (checked) {
             next[clean] = true;
@@ -88,6 +92,7 @@ Kirigami.ApplicationWindow {
     }
 
     function applyDesktopSelection(desktopJson) {
+        if (root.userEditedSelection) return;
         const text = unwrapValue(desktopJson);
         if (typeof text !== "string" || text === "") return;
         try {
@@ -165,11 +170,21 @@ Kirigami.ApplicationWindow {
         }, function() {});
     }
 
+    Connections {
+        target: root.pageStack
+        function onDepthChanged() {
+            if (root.pageStack.depth <= 1) {
+                root.folderSelectionPushed = false;
+            }
+        }
+    }
+
     function beginEnrollment() {
         if (root.enrollmentBusy) return;
         root.enrollmentBusy = true;
         root.enrollmentPrepared = false;
         root.errorMessage = "";
+        root.manualAuthUrl = "";
         root.statusMessage = "Preparing secure browser sign-in…";
         root.callDbus({
             service: root.busName,
@@ -179,10 +194,18 @@ Kirigami.ApplicationWindow {
             arguments: []
         }, function(reply) {
             const url = String(unwrapValue(reply) || "");
+            if (!url.startsWith("https://")) {
+                root.enrollmentBusy = false;
+                root.enrollmentPrepared = false;
+                root.statusMessage = "";
+                root.errorMessage = "Sign-in returned an invalid authorization URL.";
+                return;
+            }
             root.enrollmentPrepared = true;
             root.statusMessage = "Finish signing in in your browser.";
-            if (!url.startsWith("https://") || !root.openExternalUrl(url)) {
-                root.errorMessage = "Could not open browser automatically. Open this URL manually: " + url;
+            if (!root.openExternalUrl(url)) {
+                root.manualAuthUrl = url;
+                root.errorMessage = "Could not open browser automatically. Copy and open this URL manually:";
             }
         }, function(err) {
             root.enrollmentBusy = false;
@@ -206,8 +229,14 @@ Kirigami.ApplicationWindow {
             if (status === "complete") {
                 root.enrollmentBusy = false;
                 root.enrollmentPrepared = false;
+                root.manualAuthUrl = "";
                 root.statusMessage = "Sign-in completed.";
                 root.applyCredentialState("healthy");
+            } else if (status === "idle") {
+                root.enrollmentBusy = false;
+                root.enrollmentPrepared = false;
+                root.statusMessage = "";
+                root.errorMessage = "Sign-in was interrupted. Please try again.";
             } else if (status.startsWith("error:")) {
                 root.enrollmentBusy = false;
                 root.enrollmentPrepared = false;
@@ -225,6 +254,7 @@ Kirigami.ApplicationWindow {
 
     function loadCloudFolders(path) {
         root.loading = true;
+        root.cloudFoldersLoaded = false;
         root.errorMessage = "";
         root.callDbus({
             service: root.busName,
@@ -236,8 +266,10 @@ Kirigami.ApplicationWindow {
             root.loading = false;
             const folders = unwrapValue(reply);
             root.cloudFolders = Array.isArray(folders) ? folders : [];
+            root.cloudFoldersLoaded = true;
         }, function(err) {
             root.loading = false;
+            root.cloudFoldersLoaded = false;
             root.errorMessage = "Could not load folders: " + root.errorText(err);
         });
     }
@@ -302,6 +334,13 @@ Kirigami.ApplicationWindow {
                 color: Kirigami.Theme.negativeTextColor
                 Layout.fillWidth: true
             }
+            Controls.TextField {
+                visible: root.manualAuthUrl !== ""
+                Layout.fillWidth: true
+                readOnly: true
+                selectByMouse: true
+                text: root.manualAuthUrl
+            }
         }
     }
 
@@ -335,7 +374,8 @@ Kirigami.ApplicationWindow {
                     delegate: Controls.CheckBox {
                         id: folderDelegate
                         required property string modelData
-                        text: folderDelegate.modelData
+                        // Escape `&` so folder names like "R&D" do not turn into mnemonics.
+                        text: folderDelegate.modelData.replace(/&/g, "&&")
                         width: ListView.view ? ListView.view.width : implicitWidth
                         checked: root.isFolderExcluded(folderDelegate.modelData)
                         onToggled: root.toggleExcluded(folderDelegate.modelData, checked)
@@ -354,11 +394,18 @@ Kirigami.ApplicationWindow {
 
                 RowLayout {
                     Layout.fillWidth: true
+                    Controls.Button {
+                        objectName: "wizardRetryFoldersButton"
+                        text: "Retry"
+                        icon.name: "view-refresh"
+                        visible: !root.loading && !root.cloudFoldersLoaded
+                        onClicked: root.loadCloudFolders("")
+                    }
                     Item { Layout.fillWidth: true }
                     Controls.Button {
                         objectName: "wizardFinishButton"
                         text: root.saving ? "Saving…" : "Finish Setup"
-                        enabled: !root.loading && !root.saving
+                        enabled: root.cloudFoldersLoaded && !root.loading && !root.saving
                         icon.name: "dialog-ok"
                         onClicked: root.finishSetup()
                     }

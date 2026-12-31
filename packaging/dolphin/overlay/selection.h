@@ -35,21 +35,28 @@ struct RootSelection {
     }
 };
 
-inline RootSelection loadRootSelection(const QString &root)
+inline RootSelection loadRootSelection(const QString &root, QByteArray *rawOut = nullptr)
 {
     RootSelection out;
-    const QByteArray name = QFile::encodeName(root);
+    QString cleanRoot = root;
+    while (cleanRoot.endsWith(QLatin1Char('/')) && cleanRoot.size() > 1)
+        cleanRoot.chop(1);
+    const QByteArray name = QFile::encodeName(cleanRoot);
     char bytes[16001];
     const auto count = lgetxattr(name.constData(), "user.hydration.selection", bytes, sizeof(bytes));
     if (count < 0) {
         out.valid = (errno == ENODATA);
+        if (rawOut) rawOut->clear();
         return out;
     }
     if (count > 16000) {
         out.valid = false;
+        if (rawOut) rawOut->clear();
         return out;
     }
-    const auto document = QJsonDocument::fromJson(QByteArray(bytes, count));
+    const QByteArray payload(bytes, count);
+    if (rawOut) *rawOut = payload;
+    const auto document = QJsonDocument::fromJson(payload);
     if (!document.isArray()) {
         out.valid = false;
         return out;
@@ -57,12 +64,26 @@ inline RootSelection loadRootSelection(const QString &root)
     const auto array = document.array();
     out.excludedPrefixes.reserve(array.size());
     for (const auto &value : array) {
-        if (!value.isString() || value.toString().isEmpty()) {
+        if (!value.isString()) {
             out.valid = false;
             out.excludedPrefixes.clear();
             return out;
         }
-        out.excludedPrefixes.append(root + QLatin1Char('/') + value.toString());
+        const QString entry = value.toString();
+        if (entry.isEmpty() || entry.startsWith(QLatin1Char('/')) || entry.endsWith(QLatin1Char('/'))) {
+            out.valid = false;
+            out.excludedPrefixes.clear();
+            return out;
+        }
+        const QStringList segments = entry.split(QLatin1Char('/'));
+        for (const auto &seg : segments) {
+            if (seg.isEmpty() || seg == QLatin1String(".") || seg == QLatin1String("..")) {
+                out.valid = false;
+                out.excludedPrefixes.clear();
+                return out;
+            }
+        }
+        out.excludedPrefixes.append(cleanRoot + QLatin1Char('/') + entry);
     }
     return out;
 }

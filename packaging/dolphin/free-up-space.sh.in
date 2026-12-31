@@ -5,7 +5,7 @@
 # installer generates concrete units rather than shipping generic ones: this
 # action has no configuration file and no session to read one from, and a
 # wrapper that guessed either fact would guess it silently.
-set -u
+set -fu
 
 MOUNT='@MOUNT@'
 CTL='@CTL@'
@@ -126,7 +126,7 @@ for f in "$@"; do
             ;;
     esac
 
-    reply=$("$CTL" evict "$rel" 2>&1) || true
+    reply=$("$CTL" evict -- "$rel" 2>&1) || true
 
     # Free Up Space is the inverse of Keep on Device, so a file the user kept and
     # now asks to free is un-kept: a DIRECTLY pinned file is unpinned and evicted
@@ -151,8 +151,8 @@ for f in "$@"; do
         *'Pinned { via:'*)
             via=$(printf '%s' "$reply" | sed -n 's/.*via: "\(.*\)".*/\1/p')
             if [ "$via" = "$abs" ]; then
-                "$CTL" unpin "$rel" >/dev/null 2>&1 || true
-                reply=$("$CTL" evict "$rel" 2>&1) || true
+                "$CTL" unpin -- "$rel" >/dev/null 2>&1 || true
+                reply=$("$CTL" evict -- "$rel" 2>&1) || true
             fi
             ;;
     esac
@@ -203,4 +203,5 @@ else
     say problem "${done_part}These were not freed:
 
 ${problems}"
+    exit 1
 fi

@@ -33,7 +33,7 @@ Icon=onedrive-hydration
 # one relative to the sync root, because that is what the control socket's
 # evict verb takes — and it is the wrapper, not this file, that knows where the
 # sync root is: KIO has no way to restrict an entry by path.
-Exec=@ACTION@ %F
+Exec="@ACTION@" %F
 
 [Desktop Action onedriveHydrationKeepOnDevice]
 # The inverse of Free Up Space: pin the selected files so eviction skips them,
@@ -46,4 +46,4 @@ Icon=onedrive-hydration
 # A second wrapper, substituted to its own absolute path by the installer. Same
 # %F contract: the wrapper computes the relative path for `pin` and hands the
 # absolute path to `hydrate`, which reads it — the wrapper itself never does.
-Exec=@ACTION2@ %F
+Exec="@ACTION2@" %F

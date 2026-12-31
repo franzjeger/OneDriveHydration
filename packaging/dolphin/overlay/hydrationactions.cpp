@@ -12,9 +12,21 @@
 #include <QFileInfo>
 #include <QIcon>
 #include <QMenu>
-#include <QProcess>
+#include <QPointer>
 #include <QStandardPaths>
 #include <QTextStream>
+
+namespace
+{
+constexpr qsizetype kMaxAvailabilityItems = 1000;
+
+QString stripTrailingSlashes(QString path)
+{
+    while (path.endsWith(QLatin1Char('/')) && path.size() > 1)
+        path.chop(1);
+    return path;
+}
+} // namespace
 
 class HydrationActions : public KAbstractFileItemActionPlugin
 {
@@ -24,48 +36,96 @@ public:
 
     QList<QAction *> actions(const KFileItemListProperties &items, QWidget *parent) override
     {
+        if (m_lastMenu) {
+            m_lastMenu->deleteLater();
+            m_lastMenu = nullptr;
+        }
+        const auto urls = items.urlList();
+        if (urls.isEmpty() || urls.size() > kMaxAvailabilityItems)
+            return {};
+
         QFile config(QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation)
             + QStringLiteral("/onedrive-hydration/overlay-roots"));
         if (!config.open(QIODevice::ReadOnly | QIODevice::Text)) return {};
-        QStringList roots;
+        QList<QPair<QString, RootSelection>> rootSelections;
+        QStringList seenRoots;
         QTextStream in(&config);
         while (!in.atEnd()) {
-            const QString line = in.readLine().trimmed();
-            if (!line.isEmpty() && !line.startsWith('#')) roots << QFileInfo(line).canonicalFilePath();
+            const QString line = stripTrailingSlashes(in.readLine().trimmed());
+            if (line.isEmpty() || line.startsWith(QLatin1Char('#')))
+                continue;
+            const QString canonical = stripTrailingSlashes(QFileInfo(line).canonicalFilePath());
+            if (!canonical.isEmpty() && !seenRoots.contains(canonical)) {
+                seenRoots << canonical;
+                rootSelections.append({canonical, loadRootSelection(canonical)});
+            }
         }
+        if (rootSelections.isEmpty())
+            return {};
+
         QStringList paths;
-        for (const auto &url : items.urlList()) {
+        paths.reserve(urls.size());
+        for (const auto &url : urls) {
             if (!url.isLocalFile()) return {};
-            const QString path = QFileInfo(url.toLocalFile()).canonicalFilePath();
+            const QString rawPath = stripTrailingSlashes(url.toLocalFile());
+            const QFileInfo rawInfo(rawPath);
+            // Reject symlinks and special files before canonicalizing so a
+            // symlink cannot smuggle an outside target or act on a link target.
+            if (rawInfo.isSymLink() || (!rawInfo.isFile() && !rawInfo.isDir()))
+                return {};
+            const QString parentCanon = stripTrailingSlashes(QFileInfo(rawInfo.path()).canonicalFilePath());
+            if (parentCanon.isEmpty())
+                return {};
+            const QString path = (parentCanon == QLatin1String("/") ? QString() : parentCanon)
+                + QLatin1Char('/') + rawInfo.fileName();
             bool inside = false;
-            for (const auto &root : roots)
-                if (!root.isEmpty() && path.startsWith(root + '/') && selectionState(root, path) == SelectionState::Synced) inside = true;
+            for (const auto &rootSel : std::as_const(rootSelections)) {
+                if (path.startsWith(rootSel.first + QLatin1Char('/'))
+                    && rootSel.second.classify(path) == SelectionState::Synced) {
+                    inside = true;
+                    break;
+                }
+            }
             if (!inside) return {};
             paths << path;
         }
         if (paths.isEmpty()) return {};
         paths.removeDuplicates();
+        if (paths.size() > kMaxAvailabilityItems)
+            return {};
+
         auto *menu = new QMenu(parent);
+        m_lastMenu = menu;
         menu->setTitle(tr("OneDrive"));
-        menu->setIcon(QIcon::fromTheme("onedrive-hydration"));
+        menu->setIcon(QIcon::fromTheme(QStringLiteral("onedrive-hydration")));
         const auto add = [&](const QString &label, const QString &icon, const QString &verb) {
             auto *action = menu->addAction(QIcon::fromTheme(icon), label);
             connect(action, &QAction::triggered, this, [this, paths, verb] {
-                auto message = QDBusMessage::createMethodCall(QStringLiteral("io.github.franzjeger.OneDriveHydration"),
-                    QStringLiteral("/io/github/franzjeger/OneDriveHydration"), QStringLiteral("io.github.franzjeger.OneDriveHydration"),
+                auto message = QDBusMessage::createMethodCall(
+                    QStringLiteral("io.github.franzjeger.OneDriveHydration"),
+                    QStringLiteral("/io/github/franzjeger/OneDriveHydration"),
+                    QStringLiteral("io.github.franzjeger.OneDriveHydration"),
                     QStringLiteral("StartAvailabilityJob"));
                 message << verb << paths;
-                auto *call = new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(message), this);
-                connect(call, &QDBusPendingCallWatcher::finished, this, [this](QDBusPendingCallWatcher *done) {
-                    if (done->reply().type() == QDBusMessage::ErrorMessage) Q_EMIT error(done->reply().errorMessage());
+                // Keep the watcher independent of `this`: KIO may destroy the
+                // action plugin as soon as the context menu closes, before the
+                // asynchronous D-Bus reply returns.
+                auto *call = new QDBusPendingCallWatcher(QDBusConnection::sessionBus().asyncCall(message));
+                QPointer<HydrationActions> self(this);
+                connect(call, &QDBusPendingCallWatcher::finished, call, [self](QDBusPendingCallWatcher *done) {
+                    if (done->reply().type() == QDBusMessage::ErrorMessage && self)
+                        Q_EMIT self->error(done->reply().errorMessage());
                     done->deleteLater();
                 });
             });
         };
-        add(tr("Keep on Device"), "onedrive-hydration-pinned", "keep");
-        add(tr("Free Up Space"), "cloud-download", "free");
+        add(tr("Keep on Device"), QStringLiteral("onedrive-hydration-pinned"), QStringLiteral("keep"));
+        add(tr("Free Up Space"), QStringLiteral("cloud-download"), QStringLiteral("free"));
         return {menu->menuAction()};
     }
+
+private:
+    QPointer<QMenu> m_lastMenu;
 };
 
 K_PLUGIN_CLASS_WITH_JSON(HydrationActions, "hydrationactions.json")

@@ -41,11 +41,26 @@ EOF
 roots=
 add_root() {
     r=${1%/}
+    case "$r" in
+        /*) ;;
+        *)
+            printf 'refused: sync root %s must be an absolute path.\n' "$1" >&2
+            exit 1
+            ;;
+    esac
+    case "$r" in
+        *'
+'*)
+            printf 'refused: sync root path cannot contain newlines.\n' >&2
+            exit 1
+            ;;
+    esac
     if [ ! -d "$r" ]; then
         printf 'refused: sync root %s does not exist.\n' "$r" >&2
         printf 'The emblems key off this path; a wrong one silently badges nothing.\n' >&2
         exit 1
     fi
+    r=$(readlink -f -- "$r")
     roots="$roots$r
 "
 }
@@ -75,6 +90,8 @@ cleanup_build=
 if [ -z "$build_dir" ]; then
     build_dir=$(mktemp -d "${TMPDIR:-/tmp}/onedrive-overlay-build.XXXXXX")
     cleanup_build=$build_dir
+else
+    mkdir -p "$build_dir"
 fi
 trap 'if [ -n "$cleanup_build" ]; then rm -rf "$cleanup_build"; fi' EXIT
 
@@ -111,7 +128,9 @@ printf 'built: %s\n' "$so"
 # silently never appear — the plugin loads nowhere and nothing says so. So ask
 # Qt where its plugins live and install into its kf6/overlayicon namespace.
 plugin_dir=$(qtpaths6 --plugin-dir 2>/dev/null \
+    || /usr/lib/qt6/bin/qtpaths6 --plugin-dir 2>/dev/null \
     || /usr/lib/qt6/bin/qtpaths --plugin-dir 2>/dev/null \
+    || /usr/lib64/qt6/bin/qtpaths6 --plugin-dir 2>/dev/null \
     || /usr/lib64/qt6/bin/qtpaths --plugin-dir 2>/dev/null \
     || qmake6 -query QT_INSTALL_PLUGINS 2>/dev/null \
     || printf '/usr/lib/qt6/plugins')
@@ -162,7 +181,7 @@ printf '%s' "$roots" | sed 's/^/  /'
 # double badge, so the donor is removed — as part of the privileged install the
 # user already consented to by running this script, not silently.
 removed=
-for dir in /usr/lib/qt6/plugins/kf6/overlayicon /usr/lib64/qt6/plugins/kf6/overlayicon; do
+for dir in "$plugin_dir/kf6/overlayicon" /usr/lib/qt6/plugins/kf6/overlayicon /usr/lib64/qt6/plugins/kf6/overlayicon; do
     [ -d "$dir" ] || continue
     for donor in "$dir"/*onedrive*.so; do
         [ -e "$donor" ] || continue

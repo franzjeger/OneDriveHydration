@@ -51,36 +51,72 @@ data_home=${XDG_DATA_HOME:-$HOME/.local/share}
 # Refuse rather than guess, and say which fact was wrong — the installer's
 # style, for the same reason: every one of these is baked into a generated
 # file that nothing will validate later.
+case "$mount$bin_dir$data_home" in
+    *'
+'*)
+        printf 'refused: paths cannot contain newlines.\n' >&2
+        exit 1
+        ;;
+esac
+case "$mount" in
+    /*) ;;
+    *)
+        printf 'refused: sync root %s must be an absolute path.\n' "$mount" >&2
+        exit 1
+        ;;
+esac
 if [ ! -d "$mount" ]; then
     printf 'refused: sync root %s does not exist.\n' "$mount" >&2
     printf 'Pass --mount, or set the deployment up first; this script bakes the\n' >&2
     printf 'path into the action and cannot discover it later.\n' >&2
     exit 1
 fi
+mount=$(readlink -f -- "$mount")
 if [ ! -x "$bin_dir/onedrive-hydrationctl" ]; then
     printf 'refused: %s/onedrive-hydrationctl is missing or not executable.\n' "$bin_dir" >&2
     printf 'The script would appear in Files and fail only when clicked, which is\n' >&2
     printf 'too late to find out. Install the payload first, or pass --bin-dir.\n' >&2
     exit 1
 fi
-# Substitution below uses | as the sed delimiter; a path containing one would
-# silently produce a corrupt script.
-case "$mount$bin_dir" in
-    *'|'*)
-        printf 'refused: a path contains "|", which this script uses as its\n' >&2
-        printf 'substitution delimiter: %s %s\n' "$mount" "$bin_dir" >&2
-        exit 1
-        ;;
-esac
+bin_dir=$(readlink -f -- "$bin_dir")
+ctl_path=$bin_dir/onedrive-hydrationctl
+
+shell_sq_escape() {
+    awk -v s="$1" 'BEGIN { gsub(/\047/, "\047\\\047\047", s); printf "%s", s }'
+}
+
+render_template() {
+    _in=$1; _out=$2
+    _k1=$3; _v1=$4
+    _k2=$5; _v2=$6
+    awk -v k1="$_k1" -v v1="$_v1" -v k2="$_k2" -v v2="$_v2" '
+        function replace_all(str, key, val,    pos, out) {
+            if (key == "") return str
+            out = ""
+            while ((pos = index(str, key)) > 0) {
+                out = out substr(str, 1, pos - 1) val
+                str = substr(str, pos + length(key))
+            }
+            return out str
+        }
+        {
+            line = $0
+            line = replace_all(line, k1, v1)
+            line = replace_all(line, k2, v2)
+            print line
+        }
+    ' "$_in" > "$_out"
+}
 
 script_dir=$data_home/nautilus/scripts
 mkdir -p "$script_dir"
 
+mount_sq=$(shell_sq_escape "$mount")
+ctl_sq=$(shell_sq_escape "$ctl_path")
 for src_dst in "free-up-space.sh.in=Free Up Space" "keep-on-device.sh.in=Keep on Device"; do
     src=${src_dst%%=*}
     dst=$script_dir/${src_dst#*=}
-    sed -e "s|@MOUNT@|$mount|g" -e "s|@CTL@|$bin_dir/onedrive-hydrationctl|g" \
-        "$here/$src" > "$dst.tmp"
+    render_template "$here/$src" "$dst.tmp" "@MOUNT@" "$mount_sq" "@CTL@" "$ctl_sq"
     chmod 755 "$dst.tmp"
     mv -f "$dst.tmp" "$dst"
 done
@@ -108,10 +144,23 @@ for v in ("4.1", "4.0"):
 from gi.repository import Nautilus' 2>/dev/null; then
     ext_dir=$data_home/nautilus-python/extensions
     mkdir -p "$ext_dir"
-    sed -e "s|@MOUNT@|$mount|g" \
-        -e "s|@FREE@|$script_dir/Free Up Space|g" \
-        -e "s|@KEEP@|$script_dir/Keep on Device|g" \
-        "$here/onedrive-hydration-menu.py.in" > "$ext_dir/onedrive-hydration-menu.py.tmp"
+    python3 - "$here/onedrive-hydration-menu.py.in" \
+        "$ext_dir/onedrive-hydration-menu.py.tmp" \
+        "$mount" \
+        "$script_dir/Free Up Space" \
+        "$script_dir/Keep on Device" <<'PYEOF'
+import json, sys
+src_path, dst_path, mount, free_path, keep_path = sys.argv[1:6]
+with open(src_path, "r", encoding="utf-8") as f:
+    text = f.read()
+text = (
+    text.replace('"@MOUNT@"', json.dumps(mount))
+    .replace('"@FREE@"', json.dumps(free_path))
+    .replace('"@KEEP@"', json.dumps(keep_path))
+)
+with open(dst_path, "w", encoding="utf-8") as f:
+    f.write(text)
+PYEOF
     mv -f "$ext_dir/onedrive-hydration-menu.py.tmp" "$ext_dir/onedrive-hydration-menu.py"
     printf '\ninstalled the context-menu extension (nautilus-python found):\n'
     printf '  %s/onedrive-hydration-menu.py\n' "$ext_dir"

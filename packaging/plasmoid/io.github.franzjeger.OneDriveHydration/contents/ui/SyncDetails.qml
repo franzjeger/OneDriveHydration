@@ -23,7 +23,7 @@ ColumnLayout {
     }
     PC.Label {
         Layout.fillWidth: true
-        visible: details.host.account.quota !== undefined
+        visible: details.host.account.quota != null
         text: details.host.account.quota ? details.host.formatBytes(details.host.account.quota.used)
             + " of " + details.host.formatBytes(details.host.account.quota.total) + " used in OneDrive" : ""
         wrapMode: Text.Wrap
@@ -31,8 +31,10 @@ ColumnLayout {
     }
     PC.Label {
         Layout.fillWidth: true
-        visible: details.host.account.disk_available !== undefined
-        text: details.host.formatBytes(details.host.account.disk_available) + " free on this disk"
+        visible: details.host.account.disk_available != null
+        text: details.host.account.disk_available != null
+            ? details.host.formatBytes(details.host.account.disk_available) + " free on this disk"
+            : ""
         font: Kirigami.Theme.smallFont
     }
     RowLayout {
@@ -96,19 +98,23 @@ ColumnLayout {
         }
     }
     ConflictDetails { host: details.host; Layout.fillWidth: true }
-    PC.Label {
-        text: "Waiting to sync"
-        font.bold: true
-        visible: details.host.queueRows.length > 0
-        Layout.topMargin: Kirigami.Units.smallSpacing
-    }
     ColumnLayout {
         visible: !!details.host.availabilityJob.operation
         Layout.fillWidth: true
-        PC.Label {
-            text: (details.host.availabilityJob.operation === "keep" ? "Keep on Device" : "Free Up Space")
-                + (details.host.availabilityJob.cancelled ? " · Cancelled" : details.host.availabilityJob.running ? "" : (details.host.availabilityJob.errors || []).length ? " · Needs attention" : " · Finished")
-            font.bold: true
+        RowLayout {
+            Layout.fillWidth: true
+            PC.Label {
+                Layout.fillWidth: true
+                text: (details.host.availabilityJob.operation === "keep" ? "Keep on Device" : "Free Up Space")
+                    + (details.host.availabilityJob.cancelled ? " · Cancelled" : details.host.availabilityJob.running ? "" : (details.host.availabilityJob.errors || []).length ? " · Needs attention" : " · Finished")
+                font.bold: true
+            }
+            PC.ToolButton {
+                visible: !details.host.availabilityJob.running
+                icon.name: "dialog-close"
+                Accessible.name: "Dismiss availability job summary"
+                onClicked: details.host.dismissJob()
+            }
         }
         PC.ProgressBar {
             Layout.fillWidth: true
@@ -144,6 +150,12 @@ ColumnLayout {
             textFormat: Text.PlainText
             wrapMode: Text.WrapAnywhere
         }
+    }
+    PC.Label {
+        text: "Waiting to sync"
+        font.bold: true
+        visible: details.host.queueRows.length > 0
+        Layout.topMargin: Kirigami.Units.smallSpacing
     }
     Repeater {
         model: details.showAll ? details.host.queueRows : details.host.queueRows.slice(0, 10)

@@ -69,7 +69,13 @@ Kirigami.ScrollablePage {
     }
     FolderDialog {
         id: folderDialog
-        onAccepted: mountField.text = decodeURIComponent(selectedFolder.toString().replace(/^file:\/\//, ""))
+        onAccepted: {
+            const url = selectedFolder.toString();
+            if (!url.startsWith("file://")) return;
+            try {
+                mountField.text = decodeURIComponent(url.slice("file://".length)).replace(/\/+$/, "");
+            } catch (_) {}
+        }
     }
     Component.onCompleted: DBus.SessionBus.asyncCall({
         service: "io.github.franzjeger.OneDriveHydration", path: "/io/github/franzjeger/OneDriveHydration",

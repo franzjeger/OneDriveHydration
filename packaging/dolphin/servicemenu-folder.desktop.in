@@ -24,9 +24,9 @@ Actions=onedriveHydrationFreeUpSpace;onedriveHydrationKeepOnDevice;
 [Desktop Action onedriveHydrationFreeUpSpace]
 Name=Free Up Space
 Icon=onedrive-hydration
-Exec=@ACTION3@ %F
+Exec="@ACTION3@" %F
 
 [Desktop Action onedriveHydrationKeepOnDevice]
 Name=Keep on Device
 Icon=onedrive-hydration
-Exec=@ACTION2@ %F
+Exec="@ACTION2@" %F

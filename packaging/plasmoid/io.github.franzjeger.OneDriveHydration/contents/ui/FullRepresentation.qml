@@ -160,8 +160,13 @@ ColumnLayout {
                     PlasmaComponents3.ToolButton {
                         icon.name: "document-open-folder"
                         Accessible.name: "Open folder for " + transfer.modelData
-                        PlasmaComponents3.ToolTip.text: transfer.modelData
-                        PlasmaComponents3.ToolTip.visible: hovered
+                        PlasmaComponents3.ToolTip {
+                            visible: parent.hovered
+                            contentItem: PlasmaComponents3.Label {
+                                text: transfer.modelData
+                                textFormat: Text.PlainText
+                            }
+                        }
                         onClicked: full.host.openContainingFolder(transfer.modelData)
                     }
                 }
@@ -184,23 +189,34 @@ ColumnLayout {
                 Layout.margins: Kirigami.Units.largeSpacing
             }
 
-            RowLayout {
+            ColumnLayout {
                 visible: full.host.enrollmentResult !== ""
                 Layout.fillWidth: true
                 Layout.leftMargin: Kirigami.Units.largeSpacing
                 Layout.rightMargin: Kirigami.Units.largeSpacing
-                PlasmaComponents3.Label {
-                    text: full.host.enrollmentResult
-                    textFormat: Text.PlainText
-                    wrapMode: Text.WrapAnywhere
+                spacing: Kirigami.Units.smallSpacing
+                RowLayout {
                     Layout.fillWidth: true
-                    color: full.host.enrollmentFailed ? Kirigami.Theme.negativeTextColor : Kirigami.Theme.textColor
+                    PlasmaComponents3.Label {
+                        text: full.host.enrollmentResult
+                        textFormat: Text.PlainText
+                        wrapMode: Text.WrapAnywhere
+                        Layout.fillWidth: true
+                        color: full.host.enrollmentFailed ? Kirigami.Theme.negativeTextColor : Kirigami.Theme.textColor
+                    }
+                    PlasmaComponents3.ToolButton {
+                        visible: !full.host.enrollmentBusy
+                        icon.name: "dialog-close"
+                        Accessible.name: "Dismiss sign-in message"
+                        onClicked: { full.host.enrollmentResult = ""; full.host.enrollmentManualUrl = ""; }
+                    }
                 }
-                PlasmaComponents3.ToolButton {
-                    visible: !full.host.enrollmentBusy
-                    icon.name: "dialog-close"
-                    Accessible.name: "Dismiss sign-in message"
-                    onClicked: full.host.enrollmentResult = ""
+                PlasmaComponents3.TextField {
+                    visible: !!full.host.enrollmentManualUrl
+                    Layout.fillWidth: true
+                    readOnly: true
+                    selectByMouse: true
+                    text: full.host.enrollmentManualUrl || ""
                 }
             }
 
@@ -276,8 +292,13 @@ ColumnLayout {
                         visible: event.modelData.path !== ""
                         icon.name: "document-open-folder"
                         Accessible.name: "Open folder for " + event.modelData.title
-                        PlasmaComponents3.ToolTip.text: event.modelData.path
-                        PlasmaComponents3.ToolTip.visible: hovered
+                        PlasmaComponents3.ToolTip {
+                            visible: parent.hovered
+                            contentItem: PlasmaComponents3.Label {
+                                text: event.modelData.path
+                                textFormat: Text.PlainText
+                            }
+                        }
                         onClicked: full.host.openContainingFolder(event.modelData.path)
                     }
                 }
@@ -340,7 +361,7 @@ ColumnLayout {
                 PlasmaComponents3.MenuItem {
                     text: "Keep a folder on this device…"
                     icon.name: "onedrive-hydration-pinned"
-                    enabled: full.host.desktopAvailable && !full.host.availabilityJob.running
+                    enabled: full.host.desktopAvailable && !full.host.controlBusy && !full.host.availabilityJob.running
                     onTriggered: offlineFolderDialog.open()
                 }
                 PlasmaComponents3.MenuItem {

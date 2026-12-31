@@ -11,6 +11,7 @@
 #include <QTemporaryDir>
 #include <cstdio>
 #include <sys/xattr.h>
+#include <unistd.h>
 
 int main(int argc, char **argv)
 {
@@ -27,6 +28,8 @@ int main(int argc, char **argv)
     QFile file(root + "/file.txt");
     if (!file.open(QIODevice::WriteOnly)) return 2;
     file.close();
+    if (symlink(QFile::encodeName(root + "/file.txt").constData(),
+                QFile::encodeName(root + "/link-inside").constData()) != 0) return 2;
     auto result = KPluginFactory::instantiatePlugin<KAbstractFileItemActionPlugin>(KPluginMetaData(QString::fromLocal8Bit(argv[1])));
     if (!result.plugin) { fprintf(stderr, "%s\n", qPrintable(result.errorString)); return 1; }
     auto check = [&](const QStringList &paths, bool expected) {
@@ -39,7 +42,8 @@ int main(int argc, char **argv)
     };
     bool passed = check({root + "/file.txt"}, true) && check({root + "/folder"}, true)
         && check({root + "/file.txt", root + "/folder"}, true) && check({scratch.path()}, false)
-        && check({root + "/file.txt", scratch.path()}, false) && check({root}, false);
+        && check({root + "/file.txt", scratch.path()}, false) && check({root}, false)
+        && check({root + "/link-inside"}, false);
     const QByteArray bytes = "[\"folder\"]";
     passed = passed && lsetxattr(QFile::encodeName(root).constData(), "user.hydration.selection", bytes.constData(), bytes.size(), 0) == 0;
     passed = passed && check({root + "/folder"}, false) && check({root + "/file.txt"}, true);

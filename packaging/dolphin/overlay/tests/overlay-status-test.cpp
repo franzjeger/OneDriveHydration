@@ -200,6 +200,20 @@ int main(int argc, char **argv)
     selLoop.exec();
     require(selectionPushed, "root selection change refreshes watched children");
 
+    // Attention (broken placeholder) must outrank Changed regardless of directory order.
+    folder(root + "/prio");
+    file(root + "/prio/a-changed.txt");
+    attribute(root + "/prio/a-changed.txt", "user.hydration.stamp", "stale-local");
+    file(root + "/prio/z-attention.txt");
+    attribute(root + "/prio/z-attention.txt", "user.hydration.dehydrated", "1");
+    attribute(root + "/prio/z-attention.txt", "user.hydration.stamp", "stale-cloud");
+    expect(root + "/prio", "dialog-warning");
+
+    // Malformed `..` selection entries must fail closed to Unknown.
+    attribute(root, "user.hydration.selection", "[\"../escape\"]");
+    expect(root + "/clean.txt", "emblem-question");
+    attribute(root, "user.hydration.selection", "[]");
+
     fprintf(stdout, "PASS: real plugin content states, folder bounds, root scoping, ancestor and metadata refresh\n");
     return 0;
 }

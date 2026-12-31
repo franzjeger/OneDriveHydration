@@ -11,14 +11,18 @@
 #include <QFileInfo>
 #include <QFileSystemWatcher>
 #include <QHash>
+#include <QSet>
 #include <QStandardPaths>
 #include <QStringList>
 #include <QTextStream>
+#include <QTimer>
 #include <QUrl>
 
+#include <dirent.h>
+#include <fcntl.h>
 #include <sys/stat.h>
 #include <sys/xattr.h>
-#include <dirent.h>
+#include <unistd.h>
 #include <cerrno>
 #include <cstring>
 
@@ -54,6 +58,13 @@ QStringList emblems(ContentState state)
     return {};
 }
 
+QString normalizeLocalPath(QString path)
+{
+    while (path.endsWith(QLatin1Char('/')) && path.size() > 1)
+        path.chop(1);
+    return path;
+}
+
 // Where the sync roots are listed, one absolute path per line, written by
 // install-overlay.sh. The plugin only badges files under a configured root, so
 // a cloud-only placeholder anywhere else on the system (another sync client's,
@@ -63,6 +74,13 @@ QString rootsConfigPath()
     const QString base = QStandardPaths::writableLocation(QStandardPaths::GenericConfigLocation);
     return base + QStringLiteral("/onedrive-hydration/overlay-roots");
 }
+
+struct CachedSelection {
+    bool initialized = false;
+    bool hadXattr = false;
+    QByteArray raw;
+    RootSelection parsed;
+};
 } // namespace
 
 class HydrationOverlayPlugin : public KOverlayIconPlugin
@@ -73,6 +91,10 @@ class HydrationOverlayPlugin : public KOverlayIconPlugin
 public:
     HydrationOverlayPlugin()
     {
+        m_metadataTimer.setSingleShot(true);
+        m_metadataTimer.setInterval(50);
+        connect(&m_metadataTimer, &QTimer::timeout, this, &HydrationOverlayPlugin::flushMetadataChanges);
+
         loadRoots();
         // Upload completion changes the stamp without changing size or mtime.
         // Watch requested items so their badges refresh on metadata changes too.
@@ -97,7 +119,7 @@ public:
     {
         if (!item.isLocalFile())
             return {};
-        const QString path = item.toLocalFile();
+        const QString path = normalizeLocalPath(item.toLocalFile());
         if (!isUnderRoot(path))
             return {}; // not our folder: badge nobody else's files
 
@@ -113,29 +135,133 @@ private Q_SLOTS:
     // repaints it now — no stat change required, unlike KIO's own refresh.
     void onFilesChanged(const QStringList &urls)
     {
+        QSet<QString> emitted;
         for (const QString &u : urls) {
             const QUrl url(u);
             if (!url.isLocalFile())
                 continue;
-            const QString path = url.toLocalFile();
+            const QString path = normalizeLocalPath(url.toLocalFile());
             if (!isUnderRoot(path))
                 continue;
             // A child's residency/content state also changes its ancestors'
             // aggregate. Stop at the configured root, without following links.
             QString changed = path;
             while (isUnderRoot(changed)) {
-                Q_EMIT overlaysChanged(QUrl::fromLocalFile(changed), badges(changed));
-                changed = changed.left(changed.lastIndexOf(QLatin1Char('/')));
+                if (!emitted.contains(changed)) {
+                    emitted.insert(changed);
+                    Q_EMIT overlaysChanged(QUrl::fromLocalFile(changed), badges(changed));
+                }
+                const qsizetype slash = changed.lastIndexOf(QLatin1Char('/'));
+                if (slash <= 0)
+                    break;
+                changed = changed.left(slash);
             }
         }
     }
 
+    void flushMetadataChanges()
+    {
+        const QSet<QString> batch = std::move(m_pendingMetadataPaths);
+        m_pendingMetadataPaths.clear();
+        if (batch.isEmpty())
+            return;
+
+        QSet<QString> fanoutPaths;
+        QStringList notifyUrls;
+        for (const QString &rawPath : batch) {
+            const QString path = normalizeLocalPath(rawPath);
+            if (m_roots.contains(path)) {
+                // Only fan out across watched children when `user.hydration.selection`
+                // on the root actually changed — ordinary top-level file/manifest saves
+                // fire `directoryChanged(root)` too and must not trigger 512 UI-thread
+                // directory/xattr walks.
+                const RootSelection previous = m_selections.value(path).parsed;
+                const bool hadPrev = m_selections.value(path).initialized;
+                const RootSelection current = cachedRootSelection(path);
+                if (!hadPrev || previous != current) {
+                    for (const auto &child : std::as_const(m_watched)) {
+                        if (child == path || child.startsWith(path + QLatin1Char('/')))
+                            fanoutPaths.insert(child);
+                    }
+                }
+            }
+            struct stat st;
+            const QByteArray encoded = QFile::encodeName(path);
+            const bool exists = (lstat(encoded.constData(), &st) == 0);
+            const bool pinned = exists
+                && (lgetxattr(encoded.constData(), "user.hydration.pinned", nullptr, 0) >= 0);
+            if (m_pins.value(path, false) != pinned) {
+                if (exists)
+                    m_pins.insert(path, pinned);
+                else
+                    m_pins.remove(path);
+                for (const auto &child : std::as_const(m_watched)) {
+                    if (child.startsWith(path + QLatin1Char('/')))
+                        fanoutPaths.insert(child);
+                }
+            }
+            // Qt drops a file watch after deletion/replacement; prune stale entries
+            // without allocating `m_watcher.files()` copies.
+            if (!exists && !m_roots.contains(path)) {
+                m_watcher.removePath(path);
+                m_watched.removeOne(path);
+                m_pins.remove(path);
+            }
+            notifyUrls.append(QUrl::fromLocalFile(path).toString());
+        }
+
+        for (const QString &child : std::as_const(fanoutPaths))
+            Q_EMIT overlaysChanged(QUrl::fromLocalFile(child), badges(child));
+        if (!notifyUrls.isEmpty())
+            onFilesChanged(notifyUrls);
+    }
+
 private:
+    // Validate the cached parsed RootSelection against raw xattr bytes on `root`:
+    // avoids reparsing JSON on every icon paint while never serving stale state
+    // when an xattr changes before Qt's watcher event arrives.
+    RootSelection cachedRootSelection(const QString &root) const
+    {
+        const QByteArray name = QFile::encodeName(root);
+        char bytes[16001];
+        const ssize_t count = lgetxattr(name.constData(), "user.hydration.selection", bytes, sizeof(bytes));
+        auto it = m_selections.find(root);
+        if (count < 0) {
+            const bool enodata = (errno == ENODATA);
+            if (it != m_selections.end() && it->initialized && !it->hadXattr && it->parsed.valid == enodata)
+                return it->parsed;
+            CachedSelection entry;
+            entry.initialized = true;
+            entry.hadXattr = false;
+            entry.parsed.valid = enodata;
+            m_selections.insert(root, entry);
+            return entry.parsed;
+        }
+        if (count > 16000) {
+            CachedSelection entry;
+            entry.initialized = true;
+            entry.hadXattr = true;
+            entry.parsed.valid = false;
+            m_selections.insert(root, entry);
+            return entry.parsed;
+        }
+        const QByteArray raw(bytes, count);
+        if (it != m_selections.end() && it->initialized && it->hadXattr && it->raw == raw)
+            return it->parsed;
+        CachedSelection entry;
+        entry.initialized = true;
+        entry.hadXattr = true;
+        entry.raw = raw;
+        entry.parsed = loadRootSelection(root);
+        m_selections.insert(root, entry);
+        return entry.parsed;
+    }
+
     QStringList badges(const QString &path) const
     {
         for (const auto &root : m_roots) {
-            if (path != root && !path.startsWith(root + '/')) continue;
-            switch (selectionState(root, path)) {
+            if (path != root && !path.startsWith(root + QLatin1Char('/'))) continue;
+            switch (cachedRootSelection(root).classify(path)) {
             case SelectionState::Excluded: return {QStringLiteral("onedrive-hydration-excluded")};
             case SelectionState::Unknown: return {QStringLiteral("emblem-question")};
             case SelectionState::Synced: break;
@@ -147,7 +273,10 @@ private:
             while (isUnderRoot(current)) {
                 if (lgetxattr(QFile::encodeName(current).constData(), "user.hydration.pinned", nullptr, 0) >= 0)
                     return {QStringLiteral("onedrive-hydration-pinned")};
-                current = current.left(current.lastIndexOf('/'));
+                const qsizetype slash = current.lastIndexOf(QLatin1Char('/'));
+                if (slash <= 0)
+                    break;
+                current = current.left(slash);
             }
         }
         return emblems(state);
@@ -155,12 +284,18 @@ private:
 
     void watch(const QString &path)
     {
+        const QByteArray encoded = QFile::encodeName(path);
+        struct stat st;
+        // Never watch symlinks (inotify follows symlinks onto outside targets).
+        if (lstat(encoded.constData(), &st) != 0 || S_ISLNK(st.st_mode))
+            return;
+
         // Root selection changes must remain watched even after many listings.
         if (m_roots.contains(path)) {
             if (!m_watcher.directories().contains(path))
                 m_watcher.addPath(path);
             if (!m_selections.contains(path))
-                m_selections.insert(path, loadRootSelection(path));
+                cachedRootSelection(path);
             return;
         }
         // Keep resource use bounded when navigating many folders. A relisted
@@ -173,38 +308,16 @@ private:
             }
             if (!m_watcher.addPath(path))
                 return;
-            m_pins.insert(path, lgetxattr(QFile::encodeName(path).constData(), "user.hydration.pinned", nullptr, 0) >= 0);
+            m_pins.insert(path, lgetxattr(encoded.constData(), "user.hydration.pinned", nullptr, 0) >= 0);
         }
         m_watched.append(path);
     }
 
     void metadataChanged(const QString &path)
     {
-        if (m_roots.contains(path)) {
-            // Only fan out across all watched children when `user.hydration.selection`
-            // on the root actually changed — ordinary top-level file/manifest saves
-            // fire `directoryChanged(root)` too and must not trigger 512 UI-thread
-            // directory/xattr walks.
-            const RootSelection current = loadRootSelection(path);
-            if (!m_selections.contains(path) || m_selections.value(path) != current) {
-                m_selections.insert(path, current);
-                for (const auto &child : std::as_const(m_watched)) {
-                    if (child == path || child.startsWith(path + QLatin1Char('/')))
-                        Q_EMIT overlaysChanged(QUrl::fromLocalFile(child), badges(child));
-                }
-            }
-        }
-        const bool pinned = lgetxattr(QFile::encodeName(path).constData(), "user.hydration.pinned", nullptr, 0) >= 0;
-        if (m_pins.value(path) != pinned) {
-            m_pins.insert(path, pinned);
-            for (const auto &child : std::as_const(m_watched))
-                if (child.startsWith(path + '/')) Q_EMIT overlaysChanged(QUrl::fromLocalFile(child), badges(child));
-        }
-        // Qt drops a file watch after deletion/replacement; allow re-adding it
-        // when Dolphin relists the replacement.
-        if (!m_watcher.files().contains(path) && !m_watcher.directories().contains(path))
-            m_watched.removeOne(path);
-        onFilesChanged({QUrl::fromLocalFile(path).toString()});
+        m_pendingMetadataPaths.insert(normalizeLocalPath(path));
+        if (!m_metadataTimer.isActive())
+            m_metadataTimer.start();
     }
 
     static QByteArray stampOf(const struct stat &st)
@@ -255,18 +368,16 @@ private:
         constexpr int kMaxEntries = 128;
         constexpr int kMaxDepth = 4;
         int checked = 0;
+        bool changed = false;
         bool cloud = false;
         bool unknown = false;
         bool complete = true;
 
-        // Parse `user.hydration.selection` once per directory probe rather than
-        // repeating `lgetxattr` + `QJsonDocument::fromJson` on every `readdir`
-        // entry across Dolphin's UI thread.
         const QString localDecoded = QFile::decodeName(local);
         QList<QPair<QString, RootSelection>> activeRoots;
         for (const auto &root : m_roots) {
             if (localDecoded == root || localDecoded.startsWith(root + QLatin1Char('/'))) {
-                activeRoots.append({root, loadRootSelection(root)});
+                activeRoots.append({root, cachedRootSelection(root)});
             }
         }
 
@@ -276,8 +387,12 @@ private:
             if (checked >= kMaxEntries) { complete = false; break; }
             if (lgetxattr(entry.first.constData(), kIdXattr, nullptr, 0) <= 0)
                 unknown = true;
-            DIR *directory = opendir(entry.first.constData());
-            if (!directory) { unknown = true; continue; }
+            // Open without following symlinks so a directory replaced with a
+            // symlink mid-traversal fails closed instead of escaping the root.
+            const int dirfd = ::open(entry.first.constData(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+            if (dirfd < 0) { unknown = true; continue; }
+            DIR *directory = fdopendir(dirfd);
+            if (!directory) { ::close(dirfd); unknown = true; continue; }
             for (;;) {
                 errno = 0;
                 struct dirent *e = readdir(directory);
@@ -308,10 +423,13 @@ private:
                     else queue.append({child, entry.second + 1});
                 } else if (S_ISREG(st.st_mode)) {
                     const ContentState state = probeFile(child);
-                    if (state == ContentState::Changed || state == ContentState::Attention) {
+                    // Attention (corrupt/stale placeholder) has highest priority;
+                    // record Changed without short-circuiting so Attention is never hidden.
+                    if (state == ContentState::Attention) {
                         closedir(directory);
-                        return state;
+                        return ContentState::Attention;
                     }
+                    if (state == ContentState::Changed) changed = true;
                     if (state == ContentState::CloudOnly) cloud = true;
                     if (state == ContentState::Unknown) unknown = true;
                 } else {
@@ -322,6 +440,7 @@ private:
             }
             closedir(directory);
         }
+        if (changed) return ContentState::Changed;
         if (cloud) return ContentState::CloudOnly;
         if (!complete || unknown) return ContentState::Unknown;
         return ContentState::Clean;
@@ -329,23 +448,27 @@ private:
 
     void addConfiguredRoot(const QString &raw)
     {
-        if (raw.isEmpty() || m_roots.contains(raw))
+        const QString normalized = normalizeLocalPath(raw);
+        if (normalized.isEmpty() || m_roots.contains(normalized))
             return;
-        m_roots.append(raw);
-        m_watcher.addPath(raw);
-        m_selections.insert(raw, loadRootSelection(raw));
+        m_roots.append(normalized);
+        m_watcher.addPath(normalized);
+        m_pins.insert(normalized,
+            lgetxattr(QFile::encodeName(normalized).constData(), "user.hydration.pinned", nullptr, 0) >= 0);
+        cachedRootSelection(normalized);
     }
 
     void loadRoots()
     {
         m_roots.clear();
         m_selections.clear();
+        m_pins.clear();
         QFile f(rootsConfigPath());
         if (!f.open(QIODevice::ReadOnly | QIODevice::Text))
             return;
         QTextStream in(&f);
         while (!in.atEnd()) {
-            QString line = in.readLine().trimmed();
+            const QString line = normalizeLocalPath(in.readLine().trimmed());
             if (line.isEmpty() || line.startsWith(QLatin1Char('#')))
                 continue;
             // Store without a trailing slash; isUnderRoot re-adds one so that a
@@ -353,12 +476,8 @@ private:
             // sibling /home/u/OneDriveBackup. Also register `canonicalFilePath()`
             // when different (e.g. `/home -> /var/home` on ostree desktops) so
             // canonicalized URLs match `hydrationactions.cpp`.
-            while (line.endsWith(QLatin1Char('/')) && line.size() > 1)
-                line.chop(1);
             addConfiguredRoot(line);
-            QString canonical = QFileInfo(line).canonicalFilePath();
-            while (canonical.endsWith(QLatin1Char('/')) && canonical.size() > 1)
-                canonical.chop(1);
+            const QString canonical = normalizeLocalPath(QFileInfo(line).canonicalFilePath());
             if (!canonical.isEmpty())
                 addConfiguredRoot(canonical);
         }
@@ -379,7 +498,9 @@ private:
     QFileSystemWatcher m_watcher;
     QStringList m_watched;
     QHash<QString, bool> m_pins;
-    QHash<QString, RootSelection> m_selections;
+    mutable QHash<QString, CachedSelection> m_selections;
+    QSet<QString> m_pendingMetadataPaths;
+    QTimer m_metadataTimer;
 };
 
 #include "hydrationoverlay.moc"
