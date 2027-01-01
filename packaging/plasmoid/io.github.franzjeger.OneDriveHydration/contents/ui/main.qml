@@ -36,10 +36,24 @@ PlasmoidItem {
     property var desktop: ({})
     property var availabilityJob: ({})
     property int jobGeneration: 0
+    function unwrapString(v) {
+        let cur = v;
+        for (let depth = 0; depth < 4 && cur !== null && typeof cur === "object" && !Array.isArray(cur); depth++) {
+            if (cur.value !== undefined) {
+                cur = cur.value;
+            } else if (Array.isArray(cur.values) && cur.values.length > 0) {
+                cur = cur.values[0];
+            } else {
+                break;
+            }
+        }
+        return typeof cur === "string" ? cur : "";
+    }
+
     function applyJob(text, expand) {
         jobGeneration++;
         let next;
-        try { next = JSON.parse(text || "{}"); } catch (_) { next = ({}); }
+        try { next = JSON.parse(unwrapString(text) || "{}"); } catch (_) { next = ({}); }
         if (expand && next.operation && next.id !== availabilityJob.id) root.expanded = true;
         if (expand && next.operation && !next.running && (availabilityJob.running || next.id !== availabilityJob.id)) {
             const failed = (next.errors || []).length > 0;
@@ -84,27 +98,27 @@ PlasmoidItem {
     function listSharePointSites(query, onOk, onErr) {
         DBus.SessionBus.asyncCall({service: busName, path: objectPath, iface: busName,
             member: "ListSharePointSites", arguments: [query || ""]}, reply => {
-                try { onOk(JSON.parse(reply.value || "[]")); } catch (_) { onErr("Could not parse SharePoint sites."); }
+                try { onOk(JSON.parse(unwrapString(reply) || "[]")); } catch (_) { onErr("Could not parse SharePoint sites."); }
             }, reply => { onErr(reply.error.message); });
     }
     function listSharePointDrives(siteId, onOk, onErr) {
         DBus.SessionBus.asyncCall({service: busName, path: objectPath, iface: busName,
             member: "ListSharePointDrives", arguments: [siteId || ""]}, reply => {
-                try { onOk(JSON.parse(reply.value || "[]")); } catch (_) { onErr("Could not parse SharePoint libraries."); }
+                try { onOk(JSON.parse(unwrapString(reply) || "[]")); } catch (_) { onErr("Could not parse SharePoint libraries."); }
             }, reply => { onErr(reply.error.message); });
     }
     function addSharePointLibrary(siteId, siteName, driveId, driveName, folderName, onOk, onErr) {
         DBus.SessionBus.asyncCall({service: busName, path: objectPath, iface: busName,
             member: "AddSharePointLibrary", arguments: [siteId || "", siteName || "", driveId || "", driveName || "", folderName || ""]}, reply => {
                 readAll();
-                try { onOk(JSON.parse(reply.value || "{}")); } catch (_) { onOk({}); }
+                try { onOk(JSON.parse(unwrapString(reply) || "{}")); } catch (_) { onOk({}); }
             }, reply => { onErr(reply.error.message); });
     }
     function removeSharePointLibrary(driveId, onOk, onErr) {
         DBus.SessionBus.asyncCall({service: busName, path: objectPath, iface: busName,
             member: "RemoveSharePointLibrary", arguments: [driveId || ""]}, reply => {
                 readAll();
-                try { onOk(JSON.parse(reply.value || "{}")); } catch (_) { onOk({}); }
+                try { onOk(JSON.parse(unwrapString(reply) || "{}")); } catch (_) { onOk({}); }
             }, reply => { onErr(reply.error.message); });
     }
     readonly property var syncIssues: desktopAvailable ? (desktop.issues || []) : []
@@ -119,7 +133,7 @@ PlasmoidItem {
         DBus.SessionBus.asyncCall({service: busName, path: objectPath, iface: busName,
             member: "ReviewConflict", arguments: [path]}, reply => {
                 controlBusy = false;
-                try { conflictReview = JSON.parse(reply.value); } catch (_) { controlResult = "Could not read the version comparison."; }
+                try { conflictReview = JSON.parse(unwrapString(reply) || "{}"); } catch (_) { controlResult = "Could not read the version comparison."; }
             }, reply => { controlBusy = false; controlResult = reply.error.message; });
     }
     function resolveConflict(token, choice) { control("ResolveConflict", [token, choice]); }
@@ -138,7 +152,7 @@ PlasmoidItem {
     property string controlResult: ""
     function applyDesktop(text) {
         desktopGeneration++;
-        try { desktop = JSON.parse(text || "{}"); if (desktop.resolution && desktop.resolution.running) conflictReview = ({}); } catch (_) { desktop = ({}); }
+        try { desktop = JSON.parse(unwrapString(text) || "{}"); if (desktop.resolution && desktop.resolution.running) conflictReview = ({}); } catch (_) { desktop = ({}); }
     }
     function control(member, args) {
         if (controlBusy) return;
@@ -448,7 +462,7 @@ PlasmoidItem {
             member: "BeginEnrollment",
             arguments: []
         }, reply => {
-            const url = (reply && typeof reply.value === "string") ? reply.value : "";
+            const url = root.unwrapString(reply);
             if (!url.startsWith("https://")) {
                 root.enrollmentBusy = false;
                 root.enrollmentPrepared = false;
@@ -481,7 +495,7 @@ PlasmoidItem {
             arguments: []
         }, reply => {
             root.enrollmentQueryPending = false;
-            const status = reply.value;
+            const status = root.unwrapString(reply);
             if (status === "complete") {
                 root.enrollmentBusy = false;
                 root.enrollmentPrepared = false;
