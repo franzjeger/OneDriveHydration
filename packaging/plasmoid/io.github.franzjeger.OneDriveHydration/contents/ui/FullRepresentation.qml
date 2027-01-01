@@ -86,7 +86,8 @@ ColumnLayout {
                         Layout.fillWidth: true
                     }
                     RowLayout {
-                        visible: full.host.activityVisible && full.host.credentialState === "rejected"
+                        visible: (full.host.activityVisible && full.host.credentialState === "rejected")
+                            || (full.host.serviceAvailable && full.host.stateKnown && !full.host.daemonRunning)
                         spacing: Kirigami.Units.smallSpacing
                         PlasmaComponents3.Button {
                             objectName: "signInButton"

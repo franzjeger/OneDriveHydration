@@ -136,8 +136,14 @@ fn the_flyout_dials_the_surface_this_crate_serves() {
         "the flyout must show the per-file upload list"
     );
     // The documented complement to the signal: one cold read of all the
-    // properties when the service (re)appears.
+    // properties when the service (re)appears, AND unconditionally on startup
+    // so session D-Bus activation wakes onedrive-hydration-dbus.service even
+    // when nothing else has called it yet.
     assert!(qml.contains("\"GetAll\""));
+    assert!(
+        !qml.contains("Component.onCompleted: {\n        if (serviceWatcher.registered)"),
+        "Component.onCompleted must call readAll() unconditionally to trigger D-Bus activation"
+    );
     // The file action, user-initiated browser enrollment, and SharePoint methods.
     assert!(qml.contains("\"Evict\""));
     assert!(qml.contains("\"BeginEnrollment\""));

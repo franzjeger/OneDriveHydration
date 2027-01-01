@@ -490,6 +490,15 @@ PlasmoidItem {
                 root.enrollmentResult = "Sign-in completed.";
                 root.addActivity("Signed in to OneDrive", "Sign-in completed", "system-log-in", "");
                 enrollmentFeedback.restart();
+                if (!root.daemonRunning) {
+                    DBus.SessionBus.asyncCall({
+                        service: "org.freedesktop.systemd1",
+                        path: "/org/freedesktop/systemd1",
+                        iface: "org.freedesktop.systemd1.Manager",
+                        member: "StartUnit",
+                        arguments: ["onedrive-hydration.service", "replace"]
+                    });
+                }
             } else if (status === "idle") {
                 root.enrollmentBusy = false;
                 root.enrollmentPrepared = false;
@@ -659,8 +668,9 @@ PlasmoidItem {
     Plasmoid.contextualActions: [openFolderAction]
 
     Component.onCompleted: {
-        if (serviceWatcher.registered) {
-            readAll();
-        }
+        // Always perform an initial cold GetAll so D-Bus activation starts
+        // onedrive-hydration-dbus.service even when no other client has talked
+        // to the bus name yet.
+        readAll();
     }
 }

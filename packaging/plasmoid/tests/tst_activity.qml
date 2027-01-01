@@ -324,6 +324,21 @@ TestCase {
         compare(model.wizardCalls, 0);
         guided.clicked();
         compare(model.wizardCalls, 1);
+
+        // When the sync daemon is stopped (e.g. fresh install without a stored
+        // credential), sign-in and guided setup must still be reachable directly
+        // from the flyout as long as the D-Bus state service is available.
+        model.daemonRunning = false;
+        model.credentialState = "unknown";
+        wait(50);
+        verify(signIn.visible);
+        verify(guided.visible);
+
+        // Once the D-Bus state service itself is unavailable, enrollment cannot run.
+        model.serviceAvailable = false;
+        wait(50);
+        verify(!signIn.visible);
+        verify(!guided.visible);
     }
 
     function test_setup_wizard_handles_dbus_replies_scrolling_and_async_save() {
